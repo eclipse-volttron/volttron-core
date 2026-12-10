@@ -2,6 +2,7 @@ import argparse
 import configparser
 import logging
 import os
+import re
 import socket
 from collections import OrderedDict
 from configparser import ConfigParser
@@ -17,6 +18,11 @@ class MultiOrderedDict(OrderedDict):
             self[key].extend(value)
         else:
             super(MultiOrderedDict, self).__setitem__(key, value)
+
+
+def split_names(value: str | None) -> list[str]:
+    """The names in a comma- or whitespace-separated list."""
+    return [name for name in re.split(r"[,\s]+", value or "") if name]
 
 
 @dataclass
@@ -53,6 +59,10 @@ class ServerOptions:
 
     :ivar service_config: The Path to the service config file for loading services into the context.
     :vartype service_service: Path
+
+    :ivar poetry_project_exclude: Distributions to leave out of the poetry project the server creates in
+                                  ``poetry_project_path`` from its environment on the first start.
+    :vartype poetry_project_exclude: list[str]
     """
     volttron_home: Path | None = None
     instance_name: str | None = None
@@ -69,6 +79,7 @@ class ServerOptions:
     server_messagebus_id: str = "vip.server"
     agent_monitor_frequency: int = 30
     poetry_project_path: Path | None = None
+    poetry_project_exclude: list[str] = field(default_factory=list)
     enable_federation: bool = False
     federation_url: str | None  = None
     federation_password: str | None = None
@@ -227,6 +238,9 @@ class ServerOptions:
                                 found.add(v)
                         # for v in getattr(self, field.name):
                         #     parser.set("volttron", "address", v)
+                    elif field.name == 'poetry_project_exclude':
+                        if getattr(self, field.name):
+                            parser.set("volttron", "poetry-project-exclude", ", ".join(getattr(self, field.name)))
                     else:
                         if getattr(self, field.name) is not None:
                             parser.set("volttron", field.name.replace('_', '-'), str(getattr(self, field.name)))
@@ -281,6 +295,8 @@ class ServerOptions:
                         field_value = Path(field_value)
                     elif field.name == 'address':
                         field_value = field_value.split('\n')
+                    elif field.name == 'poetry_project_exclude':
+                        field_value = split_names(field_value)
                     kwargs[field.name] = field_value
                 except configparser.NoOptionError:
                     pass

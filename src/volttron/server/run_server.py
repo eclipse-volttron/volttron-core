@@ -31,6 +31,7 @@ monkey.patch_ssl()
 import subprocess
 import argparse
 import importlib
+from importlib import metadata
 import logging
 import logging.config
 import os
@@ -39,6 +40,7 @@ import stat
 import sys
 from logging import handlers
 from pathlib import Path
+from typing import Iterable
 
 import gevent
 
@@ -47,8 +49,8 @@ from volttron.utils import cli
 from volttron.server.containers import service_repo
 from volttron.server.logs import (LogLevelAction, configure_logging, early_log_buffer, log_to_file,
                                   logging_configured, logging_only_to_stderr, replay_early_logs)
-from volttron.server.server_options import ServerOptions
-from volttron.utils import ClientContext as cc, execute_command, is_volttron_running
+from volttron.server.server_options import ServerOptions, split_names
+from volttron.utils import ClientContext as cc, is_volttron_running
 from volttron.utils import (get_version, store_message_bus_config)
 from volttron.utils.persistance import load_create_store
 
@@ -103,7 +105,7 @@ def run_server():
             raise ValueError("VOLTTRON is run with --dev but unable to find pyproject.toml is current directory - "
                              f"{server_options.poetry_project_path}")
     else:
-        setup_poetry_project(server_options.poetry_project_path)
+        setup_poetry_project(server_options.poetry_project_path, server_options.poetry_project_exclude)
 
     start_volttron_process(server_options)
 
@@ -131,6 +133,9 @@ def parse_server_args(args: list[str], server_options: ServerOptions, volttron_h
         del opts.config
     if getattr(opts, "address", None):
         opts.address = list(dict.fromkeys(opts.address))    # once each, in order
+    # Comma- or space-separated, from the command line and the config file; once each, in order.
+    opts.poetry_project_exclude = list(dict.fromkeys(name for value in opts.poetry_project_exclude
+                                                     for name in split_names(value)))
     if opts.log_config:
         if opts.verboseness != logging.WARNING:
             parser.error("cannot specify both --log-config and --verbose/--quiet/--verboseness; set the verbosity "
@@ -150,16 +155,24 @@ def parse_server_args(args: list[str], server_options: ServerOptions, volttron_h
     return opts
 
 
-def setup_poetry_project(python_project_path: Path):
-    toml = os.path.join(python_project_path, "pyproject.toml")
-    lockfile = os.path.join(python_project_path, "lockfile")
-    if os.path.isfile(toml):
+def poetry_command(*args: str) -> list[str]:
+    """A poetry command run by the server's own interpreter (poetry is a dependency of volttron-core), not the first
+    ``poetry`` on PATH, which need not belong to the server's environment."""
+    return [sys.executable, "-m", "poetry", *args]
+
+
+def setup_poetry_project(python_project_path: Path, exclude: Iterable[str] = ()):
+    """Lock the poetry project in ``python_project_path``, creating it first from the running environment if there is
+    none. ``exclude`` names distributions to leave out of a new project."""
+    toml = python_project_path / "pyproject.toml"
+    lock = python_project_path / "poetry.lock"
+    if toml.is_file():
         # try running poetry command to see if python version in pyproject.toml matches the current activated
         # environments python's version
         # ideally if toml exists poetry.lock file should also exist.
         # Run poetry lock. It will error if there is python version mismatch.
         # If python version is right, create lock file or completes successfully without doing anything
-            cmd = ["poetry", "lock", "--directory", python_project_path.as_posix()]
+            cmd = poetry_command("lock", "--directory", python_project_path.as_posix())
             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             stdout, stderr = p.communicate()  # Use p2's output directly
             if p.returncode != 0:
@@ -179,88 +192,31 @@ def setup_poetry_project(python_project_path: Path):
             else:
                 # all is well with existing poetry project return
                 return
-    try:
-        # No toml file.
-        # init a poetry project with the current env's python version, and add all the existing env's libraries
-        # to the poetry project using poetry add.
-        cmd = [
-            "poetry", "init", "--directory",
-            python_project_path.as_posix(), "--name", "volttron",
-            "--python", f"~{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-            "--author", "volttron <volttron@pnnl.gov>", "--quiet"
-        ]
-        execute_command(cmd)
-        cmd = [
-            "poetry", "--directory",
-            python_project_path.as_posix(), "source", "add", "--priority=supplemental", "test-pypi",
-            "https://test.pypi.org/simple/"
-        ]
-        execute_command(cmd)
 
-        # Now add editable source packages
-        # Add these first so that these don't get overwritten by non-editable package's dependency
-        # i.e. if pointing to volttron-core dir, add this to poetry first so that volttron-lib-auth that depends on
-        # volttron-core from pypi won't overwrite the source package
-        pip_cmd = ["pip", "list", "--editable"]
-        p = subprocess.Popen(pip_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        stdout, stderr = p.communicate()  # Use p2's output directly
-        if p.returncode != 0:
-            raise RuntimeError("Error from listing editable packages:", stderr.decode())
-        i = 0
-        for line in stdout.decode().splitlines():
-            print(line)
-            i = i + 1
-            if i < 3:
-                continue
-            poetry_cmd = ["poetry", "add", "--directory", python_project_path.as_posix(), "--editable", line.split()[2]]
-            p = subprocess.Popen(poetry_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            stdout, stderr = p.communicate()  # Use p2's output directly
-            if p.returncode != 0:
-                raise RuntimeError("Unable to add editable package to $VOLTTRON_HOME/pyproject.toml:", stderr.decode())
+    # No project yet: record the environment as installed (editable checkouts and directory installs as path
+    # dependencies, git installs at their commit, everything else at its version), so locking resolves to the
+    # environment and installs nothing. Adding packages one at a time used to resolve each editable checkout's
+    # dependencies afresh and upgrade the environment under the platform.
+    from volttron.server.environment import environment_dependencies, environment_project, names_in
+    distributions = list(metadata.distributions())
+    project = environment_project(distributions, exclude)
+    python_project_path.mkdir(parents=True, exist_ok=True)
+    toml.write_text(project)
+    _log.info(f"Locking the poetry project {toml}, created from the environment of {sys.executable}")
+    p = subprocess.run(poetry_command("lock", "--no-interaction", "--directory", python_project_path.as_posix()),
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    if p.returncode == 0:
+        return
+    toml.unlink(missing_ok=True)
+    lock.unlink(missing_ok=True)
+    output = "\n".join(part.strip() for part in (p.stderr, p.stdout) if part.strip())
+    named = names_in(output, environment_dependencies(distributions, exclude))
+    raise RuntimeError(f"Unable to lock the poetry project for the environment of {sys.executable}, so "
+                       f"{toml} and {lock.name} were removed. Distributions in poetry's message: "
+                       f"{', '.join(named) or 'none recognised'}. Fix the environment, or leave distributions out of "
+                       f"the project with poetry-project-exclude in the [volttron] section of $VOLTTRON_HOME/config. "
+                       f"Poetry's message:\n{output}")
 
-        # now do multiple piped commands. add all non-editable packages in one go using piped cmd
-        pip_cmd = ["pip", "list", "--format", "freeze",  "--exclude-editable"]
-        # Second command
-        grep_cmd = ["grep", "-v", "volttron=="]
-        # Third command
-        poetry_cmd = ["xargs", "poetry", "add", "--directory", python_project_path.as_posix()]
-
-        err_msg = ""
-        # Execute the first command
-        p1 = subprocess.Popen(pip_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        p1_stdout, p1_stderr = p1.communicate()
-        # Check and print the output of the first command
-        if p1.returncode != 0:
-            err_msg = "Error from pip command:", p1_stderr.decode()
-        else:
-            # Execute the second command, with stdin from the first command's stdout
-            p2 = subprocess.Popen(grep_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            p2_stdout, p2_stderr = p2.communicate(input=p1_stdout)    # Use p1's output directly
-            # Check and print the output of the second command
-            if p2.returncode != 0:
-                err_msg = "Error from grep command:", p2_stderr.decode()
-            else:
-                # Check if `grep` produced any output
-                if not p2_stdout.strip():
-                    print("No packages to add; grep output is empty.")
-                else:
-                    # Execute the third command, with stdin from the second command's stdout
-                    p3 = subprocess.Popen(poetry_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                    p3_stdout, p3_stderr = p3.communicate(input=p2_stdout)    # Use p2's output directly
-                    if p3.returncode != 0:
-                        err_msg = "Error from poetry command:", p3_stderr.decode()
-
-        if err_msg:
-            err_msg = (f"Unable to update pyproject.toml in {python_project_path.as_posix()} with venv's current list of "
-                       f"libs. {err_msg}")
-            raise RuntimeError(err_msg)
-    except RuntimeError:
-        # in case of any errors, remove pyproject.toml and poetry.lock if it exists.
-        if os.path.exists(toml):
-            os.remove(toml)
-        if os.path.exists(lockfile):
-            os.remove(lockfile)
-        raise
 
 def configure_server_logging(opts):
     """Configure logging once, from the parsed options (config file included), and replay the records __main__
@@ -753,6 +709,12 @@ def build_arg_parser(options: ServerOptions) -> argparse.ArgumentParser:
                         dest="dev_mode",
                         default=False,
                         help="development mode with poetry environment to build volttron libraries from source/pypi")
+    parser.add_argument("--poetry-project-exclude",
+                        metavar="NAMES",
+                        action="append",
+                        default=[],
+                        help="distributions (comma- or space-separated; may be repeated) to leave out of the poetry "
+                        "project created from the environment on the first start")
 
     parser.add_argument("-h", "--help", action="help", default=argparse.SUPPRESS,
                         help="show this help message and exit")
