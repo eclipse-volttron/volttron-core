@@ -31,6 +31,7 @@ import logging.config
 import os
 import re
 import stat
+import sys
 import syslog
 import traceback
 from logging import FileHandler
@@ -192,6 +193,14 @@ def early_log_buffer() -> Optional[EarlyLogBuffer]:
 def logging_configured() -> bool:
     """Whether the root logger has a handler other than the early buffer."""
     return any(not isinstance(h, EarlyLogBuffer) for h in logging.getLogger().handlers)
+
+
+def logging_only_to_stderr() -> bool:
+    """Whether every configured handler of the root logger writes to ``sys.stderr`` (the server without ``-l``)."""
+    handlers = [h for h in logging.getLogger().handlers if not isinstance(h, EarlyLogBuffer)]
+    return bool(handlers) and all(
+        isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler) and h.stream is sys.stderr
+        for h in handlers)
 
 
 def replay_early_logs():

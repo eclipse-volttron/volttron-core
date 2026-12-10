@@ -46,7 +46,7 @@ from volttron.server import aip
 from volttron.utils import cli
 from volttron.server.containers import service_repo
 from volttron.server.logs import (LogLevelAction, configure_logging, early_log_buffer, log_to_file,
-                                  logging_configured, replay_early_logs)
+                                  logging_configured, logging_only_to_stderr, replay_early_logs)
 from volttron.server.server_options import ServerOptions
 from volttron.utils import ClientContext as cc, execute_command, is_volttron_running
 from volttron.utils import (get_version, store_message_bus_config)
@@ -1098,6 +1098,12 @@ def _main():
         sys.exit(run_server())
     except KeyboardInterrupt:
         pass
+    except Exception as exc:
+        # Python prints the traceback to stderr on the way out; put it in the configured log as well, unless that log
+        # is stderr itself (volttron-core#397).
+        if logging_configured() and not logging_only_to_stderr():
+            _log.exception(f"VOLTTRON stopped: {exc}")
+        raise
 
 
 if __name__ == "__main__":
