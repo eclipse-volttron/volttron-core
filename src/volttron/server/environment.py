@@ -1,0 +1,140 @@
+# -*- coding: utf-8 -*- {{{
+# ===----------------------------------------------------------------------===
+#
+#                 Installable Component of Eclipse VOLTTRON
+#
+# ===----------------------------------------------------------------------===
+#
+# Copyright 2026 Battelle Memorial Institute
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may not
+# use this file except in compliance with the License. You may obtain a copy
+# of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+#
+# ===----------------------------------------------------------------------===
+# }}}
+"""The platform's poetry project, written from the running interpreter's environment.
+
+On its first start the server records the environment it runs in as ``$VOLTTRON_HOME/pyproject.toml``, the poetry
+project it later adds agents to. Every distribution is recorded as it is installed, so ``poetry lock`` resolves to
+the environment and changes nothing in it.
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+from importlib import metadata
+from typing import Iterable
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
+
+# The Monolithic VOLTTRON meta-package: never a dependency of the platform's project.
+ALWAYS_EXCLUDED = ("volttron", )
+
+
+def canonical_name(name: str) -> str:
+    """The PEP 503 normalized form of a distribution name."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _toml_string(value: str) -> str:
+    # A JSON string without ASCII escaping is a valid TOML basic string.
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _path_from_url(url: str) -> str:
+    return url2pathname(unquote(urlparse(url).path))
+
+
+def dependency_spec(dist: metadata.Distribution) -> tuple[bool, str]:
+    """How ``dist`` is recorded: ``(from_source, spec)``, ``from_source`` being true for a directory or git install.
+
+    An editable install is a ``develop = true`` path dependency and a non-editable directory install a ``develop =
+    false`` one, so poetry never replaces a checkout or a local build with the index's copy. A git install is a git
+    dependency at its exact commit. Anything else is its installed version.
+    """
+    text = dist.read_text("direct_url.json")
+    info = json.loads(text) if text else {}
+    url = info.get("url", "")
+    if "dir_info" in info and url.startswith("file:"):
+        develop = "true" if info["dir_info"].get("editable") else "false"
+        return True, f"{{ path = {_toml_string(_path_from_url(url))}, develop = {develop} }}"
+    vcs = info.get("vcs_info", {})
+    if vcs.get("vcs") == "git" and vcs.get("commit_id"):
+        spec = f"git = {_toml_string(url)}, rev = {_toml_string(vcs['commit_id'])}"
+        if info.get("subdirectory"):
+            spec += f", subdirectory = {_toml_string(info['subdirectory'])}"
+        return True, f"{{ {spec} }}"
+    return False, _toml_string(dist.version)
+
+
+def environment_dependencies(distributions: Iterable[metadata.Distribution],
+                             exclude: Iterable[str] = ()) -> dict[str, str]:
+    """The project's dependencies, name to TOML value, one per distribution, sorted by canonical name.
+
+    A distribution installed twice (a checkout's ``src/*.egg-info`` beside its editable install) appears once, the
+    directory or git install winning. The names in ``exclude`` and the Monolithic ``volttron`` meta-package are left
+    out.
+    """
+    excluded = {canonical_name(name) for name in (*ALWAYS_EXCLUDED, *exclude)}
+    entries: dict[str, tuple[str, bool, str]] = {}
+    for dist in distributions:
+        name = dist.metadata["Name"]
+        if not name or canonical_name(name) in excluded:
+            continue
+        from_source, spec = dependency_spec(dist)
+        key = canonical_name(name)
+        if key not in entries or (from_source and not entries[key][1]):
+            entries[key] = (name, from_source, spec)
+    return {name: spec for _, (name, _, spec) in sorted(entries.items())}
+
+
+def environment_project(distributions: Iterable[metadata.Distribution] | None = None,
+                        exclude: Iterable[str] = ()) -> str:
+    """The text of the platform's ``pyproject.toml``: every distribution in ``distributions`` (by default the
+    running interpreter's environment) as installed, Python pinned to the running version, and the test-pypi index
+    as a supplemental source."""
+    if distributions is None:
+        distributions = metadata.distributions()
+    v = sys.version_info
+    lines = [
+        "[tool.poetry]",
+        'name = "volttron"',
+        'version = "0.1.0"',
+        'description = ""',
+        'authors = ["volttron <volttron@pnnl.gov>"]',
+        "package-mode = false",
+        "",
+        "[tool.poetry.dependencies]",
+        f'python = "~{v.major}.{v.minor}.{v.micro}"',
+    ]
+    # Names are quoted: they may contain dots (backports.tarfile).
+    lines += [f"{_toml_string(name)} = {spec}" for name, spec in environment_dependencies(distributions, exclude).items()]
+    lines += [
+        "",
+        "[[tool.poetry.source]]",
+        'name = "test-pypi"',
+        'url = "https://test.pypi.org/simple/"',
+        'priority = "supplemental"',
+        "",
+        "[build-system]",
+        'requires = ["poetry-core>=2.0.0,<3.0.0"]',
+        'build-backend = "poetry.core.masonry.api"',
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def names_in(text: str, names: Iterable[str]) -> list[str]:
+    """The ``names`` that occur in ``text`` (poetry's message about a conflict), compared in canonical form."""
+    words = {canonical_name(word) for word in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]|[A-Za-z0-9]", text)}
+    return [name for name in names if canonical_name(name) in words]
