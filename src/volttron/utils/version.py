@@ -26,9 +26,7 @@ __all__ = ["get_version"]
 
 from pathlib import Path
 import importlib.metadata as importlib_metadata
-import sys
 
-from volttron.utils import execute_command
 
 # Version is going to start out as None and get set when import is done.
 __version__ = None
@@ -59,20 +57,14 @@ except importlib_metadata.PackageNotFoundError:
             try:
                 import tomli as toml_loader  # type: ignore[import]
             except ModuleNotFoundError:
-                # Neither tomllib nor tomli is available; fall back to pip list mechanism.
                 raise ValueError("No TOML parser available")
 
         with open(toml_file, "rb") as f:
             pyproject = toml_loader.load(f)
         __version__ = pyproject["tool"]["poetry"]["version"]
     except ValueError:
-        cmd = [sys.executable, "-m", "pip", "list"]
-        results = execute_command(cmd).split("\n")
-        for r in results:
-            if r.find("volttron-core") >= 0:
-                # split trims and removes whitespace around the elements.
-                __version__ = r.split()[1]
-                break
+        # pip list would read the same installed metadata that importlib.metadata found nothing in.
+        pass
 
 if not __version__:
     raise ImportError("Couldn't find version for volttron-core library!")
