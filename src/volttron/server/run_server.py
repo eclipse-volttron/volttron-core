@@ -47,6 +47,8 @@ import gevent
 from volttron.server import aip
 from volttron.utils import cli
 from volttron.server.containers import service_repo
+from volttron.server.environment import (environment_dependencies, environment_project, names_in, poetry_command,
+                                         poetry_environment)
 from volttron.server.logs import (LogLevelAction, configure_logging, early_log_buffer, log_to_file,
                                   logging_configured, logging_only_to_stderr, replay_early_logs)
 from volttron.server.server_options import ServerOptions, split_names
@@ -155,12 +157,6 @@ def parse_server_args(args: list[str], server_options: ServerOptions, volttron_h
     return opts
 
 
-def poetry_command(*args: str) -> list[str]:
-    """A poetry command run by the server's own interpreter (poetry is a dependency of volttron-core), not the first
-    ``poetry`` on PATH, which need not belong to the server's environment."""
-    return [sys.executable, "-m", "poetry", *args]
-
-
 def setup_poetry_project(python_project_path: Path, exclude: Iterable[str] = ()):
     """Lock the poetry project in ``python_project_path``, creating it first from the running environment if there is
     none. ``exclude`` names distributions to leave out of a new project."""
@@ -173,7 +169,8 @@ def setup_poetry_project(python_project_path: Path, exclude: Iterable[str] = ())
         # Run poetry lock. It will error if there is python version mismatch.
         # If python version is right, create lock file or completes successfully without doing anything
             cmd = poetry_command("lock", "--directory", python_project_path.as_posix())
-            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 env=poetry_environment())
             stdout, stderr = p.communicate()  # Use p2's output directly
             if p.returncode != 0:
                 # ideally we are expecting only a python version mismatch
@@ -197,14 +194,13 @@ def setup_poetry_project(python_project_path: Path, exclude: Iterable[str] = ())
     # dependencies, git installs at their commit, everything else at its version), so locking resolves to the
     # environment and installs nothing. Adding packages one at a time used to resolve each editable checkout's
     # dependencies afresh and upgrade the environment under the platform.
-    from volttron.server.environment import environment_dependencies, environment_project, names_in
     distributions = list(metadata.distributions())
     project = environment_project(distributions, exclude)
     python_project_path.mkdir(parents=True, exist_ok=True)
     toml.write_text(project)
     _log.info(f"Locking the poetry project {toml}, created from the environment of {sys.executable}")
     p = subprocess.run(poetry_command("lock", "--no-interaction", "--directory", python_project_path.as_posix()),
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, env=poetry_environment())
     if p.returncode == 0:
         return
     toml.unlink(missing_ok=True)

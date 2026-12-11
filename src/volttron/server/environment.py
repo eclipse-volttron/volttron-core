@@ -29,11 +29,13 @@ the environment and changes nothing in it.
 """
 from __future__ import annotations
 
+import importlib
 import json
+import os
 import re
 import sys
 from importlib import metadata
-from typing import Iterable
+from typing import Iterable, Mapping
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
@@ -138,3 +140,37 @@ def names_in(text: str, names: Iterable[str]) -> list[str]:
     """The ``names`` that occur in ``text`` (poetry's message about a conflict), compared in canonical form."""
     words = {canonical_name(word) for word in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]|[A-Za-z0-9]", text)}
     return [name for name in names if canonical_name(name) in words]
+
+
+def poetry_command(*args: str) -> list[str]:
+    """A poetry command run by the server's own interpreter (poetry is a dependency of volttron-core), not the first
+    ``poetry`` on PATH, which need not belong to the server's environment. Run it with :func:`poetry_environment`."""
+    return [sys.executable, "-m", "poetry", *args]
+
+
+def poetry_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The process environment for a poetry command that acts on the server's own Python environment.
+
+    Poetry chooses the environment to install into by itself: ``VIRTUAL_ENV`` if set, else its own interpreter when
+    ``virtualenvs.create`` is off, else a project virtualenv it creates (in ``$VOLTTRON_HOME`` or its cache). This
+    pins the choice to the server's environment, however the server was started: ``VIRTUAL_ENV`` is the server's
+    virtualenv (unset when the server does not run in one), poetry never creates a virtualenv, and the keyring is
+    off, so a headless server never waits on one.
+    """
+    env = dict(os.environ if base is None else base)
+    if sys.prefix != sys.base_prefix:
+        env["VIRTUAL_ENV"] = sys.prefix
+    else:
+        env.pop("VIRTUAL_ENV", None)
+    env["POETRY_VIRTUALENVS_CREATE"] = "false"
+    env["POETRY_KEYRING_ENABLED"] = "false"
+    return env
+
+
+def installed_distribution(name: str) -> tuple[str, str]:
+    """The version and install location (its site-packages directory) of the distribution ``name``, as the server's
+    interpreter sees it: the one that runs the agents. The import caches are invalidated first, so a distribution
+    installed while the server runs is found. Raises ``importlib.metadata.PackageNotFoundError``."""
+    importlib.invalidate_caches()
+    dist = metadata.distribution(name)
+    return dist.version, str(dist.locate_file(""))
