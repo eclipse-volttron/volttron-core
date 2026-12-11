@@ -40,8 +40,9 @@ from typing import Iterable, Iterator, NamedTuple, Sequence
 
 __all__ = ["AddConstAction", "ConfigSetting", "config_args", "expandall", "read_config", "as_bool"]
 
-_TRUE = {"1", "true", "yes", "on"}
-_FALSE = {"0", "false", "no", "off"}
+# The short forms t/y and f/n are accepted because the parser before the argparse server read them so.
+_TRUE = {"1", "true", "t", "yes", "y", "on"}
+_FALSE = {"0", "false", "f", "no", "n", "off"}
 
 
 def expandall(string: str) -> str:
@@ -50,7 +51,7 @@ def expandall(string: str) -> str:
 
 
 def as_bool(value) -> bool:
-    """A config or command-line boolean: a bool, or one of 1/0, true/false, yes/no, on/off (any case)."""
+    """A config or command-line boolean: a bool, or one of 1/0, true/false, t/f, yes/no, y/n, on/off (any case)."""
     if isinstance(value, bool):
         return value
     text = str(value).strip().lower()
@@ -136,7 +137,7 @@ def config_args(parser: argparse.ArgumentParser, path: str | Path, *, sections: 
 
     try:
         settings = list(read_config(path))
-    except ValueError as e:
+    except (OSError, ValueError) as e:      # a missing or unreadable file, or a line that does not parse
         parser.error(str(e))
     for setting in settings:
         if setting.section not in sections:
