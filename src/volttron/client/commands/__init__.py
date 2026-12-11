@@ -22,9 +22,9 @@
 # ===----------------------------------------------------------------------===
 # }}}
 """ Core package."""
-from gevent import monkey
+from volttron.patching import monkey_patch
 
-monkey.patch_all()
+monkey_patch()     # vctl patches what the server and agents patch, not everything
 
 from volttron.utils import get_version
 

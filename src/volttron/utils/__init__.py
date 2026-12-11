@@ -77,28 +77,6 @@ def set_agent_identity(identity: Identity):
         os.environ[env_key] = identity
 
 
-def monkey_patch():
-    from gevent import monkey
-
-    # At this point these are the only things that need to be patched
-    # and the server and client are working harmoniously with this.
-    patches = [
-        ('ssl', monkey.patch_ssl),
-        ('socket', monkey.patch_socket),
-        ('os', monkey.patch_os),
-    # With os patched, gevent (25.8.1 and later) closes pipe ends through the hub, so subprocess must be
-    # patched too: otherwise Popen blocks reading its error pipe for the hub that never runs, and every
-    # subprocess call hangs (seen as agent installs timing out after 'poetry add').
-    ('subprocess', monkey.patch_subprocess),
-    ]
-
-    # patch modules if necessary.  Only if the module hasn't been patched before.
-    # this could happen if the server code uses the client (which it does).
-    for module, fn in patches:
-        if not monkey.is_module_patched(module):
-            fn()
-
-
 def is_regex(value: str) -> bool:
     """
     Determine if the passed value is a regular expression or not.  A regular expression
@@ -192,5 +170,5 @@ __all__: List[str] = [
     "process_timestamp", "parse_timestamp_string", "execute_command", "get_version", "get_aware_utc_now",
     "get_utc_seconds_from_epoch", "wait_for_volttron_startup", "normalize_identity", "ClientContext",
     "format_timestamp", "store_message_bus_config", "is_ip_private", "fix_sqlite3_datetime", "vip_main", "get_module",
-    "get_class", "get_subclasses", "monkey_patch", "is_volttron_running"
+    "get_class", "get_subclasses", "is_volttron_running"
 ]
