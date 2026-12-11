@@ -34,6 +34,7 @@ import signal
 import sys
 import tarfile
 import uuid
+from importlib import metadata
 from typing import Optional
 
 # import requests
@@ -45,6 +46,7 @@ from gevent.subprocess import PIPE
 
 from volttron.client.known_identities import VOLTTRON_CENTRAL_PLATFORM
 from volttron.server.decorators import service
+from volttron.server.environment import installed_distribution, poetry_command, poetry_environment
 from volttron.server.server_options import ServerOptions
 from volttron.types.auth.auth_service import AuthService
 from volttron.types.auth.auth_credentials import CredentialsStore
@@ -626,8 +628,7 @@ class AIPplatform:
         Removes the library from current pyproject toml project, which in turn uninstalls the library from current
         venv
         """
-        cmd = ["poetry", "--directory", self._server_opts.poetry_project_path.as_posix(), "remove", library]
-        execute_command(cmd)
+        execute_command(poetry_command("--directory", self._server_opts.poetry_project_path.as_posix(), "remove", library), env=poetry_environment())
 
     def _raise_error_if_identity_exists_without_force(self, vip_identity: str, force: bool):
         """
@@ -656,8 +657,7 @@ class AIPplatform:
         site_package_dir = None
         version = None
         if editable and os.path.isdir(source):
-            cmd = ["poetry", "version"]
-            response = execute_command(cmd, cwd=source)
+            response = execute_command(poetry_command("version"), cwd=source, env=poetry_environment())
             if response:
                 # response is of the format <agent-name> <version number>
                 agent_or_lib_name, version = response.split()
@@ -678,7 +678,7 @@ class AIPplatform:
             # ideally we should never get here! if we get here we haven't handled some specific input format.
             raise RuntimeError(f"Unexpected Error: Unable to get agent or library name based on {source}")
 
-        cmd_add = ["poetry", "--directory", self._server_opts.poetry_project_path.as_posix()]
+        cmd_add = poetry_command("--directory", self._server_opts.poetry_project_path.as_posix())
         if pre_release:
             cmd_add.append("--allow-prereleases")
         if editable:
@@ -690,10 +690,8 @@ class AIPplatform:
         if force:
             # check if there is even a current version to uninstall
             try:
-                cmd = ["pip", "show", agent_or_lib_name]
-                response = execute_command(cmd)
-                current_version = re.search(".*\nVersion: (.*)", response).groups()[0].strip()
-            except RuntimeError as e:
+                current_version, _ = installed_distribution(agent_or_lib_name)
+            except metadata.PackageNotFoundError:
                 # unable to find any existing agent or lib to uninstall so make force = False
                 force = False
 
@@ -703,12 +701,9 @@ class AIPplatform:
             # We essentially have to remove and add. so do a dry run to see nothing will break
             #
             try:
-                cmd_dry_run = [
-                    "poetry", "--directory",
-                    self._server_opts.poetry_project_path.as_posix(), "remove", agent_or_lib_name, "--dry-run"
-                ]
+                cmd_dry_run = poetry_command("--directory", self._server_opts.poetry_project_path.as_posix(), "remove", agent_or_lib_name, "--dry-run")
                 # we only care about the return code. is return code is non-zero below will raise exception
-                execute_command(cmd_dry_run)
+                execute_command(cmd_dry_run, env=poetry_environment())
             except RuntimeError as r:
                 raise RuntimeError(f"Attempting to remove current version of agent or library {agent_or_lib_name} "
                                    f"using poetry fails with following error: {r}")
@@ -718,7 +713,7 @@ class AIPplatform:
                 cmd_dry_run.extend(cmd_add)
                 cmd_dry_run.append("--dry-run")
                 # we only care about the return code. is return code is non-zero below will raise exception
-                execute_command(cmd_dry_run)
+                execute_command(cmd_dry_run, env=poetry_environment())
             except RuntimeError as r:
                 raise RuntimeError(f"Attempt to install {agent_or_lib_name} using poetry fails "
                                    f"with following error:{r}")
@@ -731,12 +726,9 @@ class AIPplatform:
             # In such case, we should be able to revert to current version - so explicitly find current version and
             # see if that can be installed from pypi because local wheel might not be there anymore.
             try:
-                cmd_dry_run = [
-                    "poetry", "--directory",
-                    self._server_opts.poetry_project_path.as_posix(), "add", f"{agent_or_lib_name}=={current_version}",
-                    "--dry-run"
-                ]
-                execute_command(cmd_dry_run)
+                cmd_dry_run = poetry_command("--directory", self._server_opts.poetry_project_path.as_posix(), "add",
+                                             f"{agent_or_lib_name}=={current_version}", "--dry-run")
+                execute_command(cmd_dry_run, env=poetry_environment())
             except RuntimeError as r:
                 raise RuntimeError(f"Unable to find currently installed version of {agent_or_lib_name} "
                                    f"({current_version}) in pypi. Aborting --force install of {source} as we dont have "
@@ -746,17 +738,14 @@ class AIPplatform:
 
             # No exception. Worst case we can revert so safely uninstall current version.
             _log.warning(f"Removing current version of {agent_or_lib_name}")
-            cmd = [
-                "poetry", "--directory",
-                self._server_opts.poetry_project_path.as_posix(), "remove", f"{agent_or_lib_name}"
-            ]
-            execute_command(cmd)
+            execute_command(poetry_command("--directory", self._server_opts.poetry_project_path.as_posix(), "remove", agent_or_lib_name),
+                            env=poetry_environment())
 
         # finally install agent passed!
         response = None
         try:
             _log.debug(f"Executing agent install command : {cmd_add}")
-            response = execute_command(cmd_add)
+            response = execute_command(cmd_add, env=poetry_environment())
             # if above cmd returned non-zero code it would throw exception.
             # if we are here we succeeded installing some compatible version of the package.
             # Now find agent version installed
@@ -766,12 +755,9 @@ class AIPplatform:
                 _log.info("--force was used. Attempting to reinstall agent/library version that was previously "
                           f"present in env ({agent_or_lib_name}=={current_version})")
                 try:
-                    cmd = [
-                        "poetry", "--directory",
-                        self._server_opts.poetry_project_path.as_posix(), "add",
-                        f"{agent_or_lib_name}=={current_version}"
-                    ]
-                    execute_command(cmd)
+                    execute_command(poetry_command("--directory", self._server_opts.poetry_project_path.as_posix(), "add",
+                                                   f"{agent_or_lib_name}=={current_version}"),
+                                    env=poetry_environment())
                 except RuntimeError as e:
                     # We are in trouble. we are not able to install give agent version and unable to roll back to the
                     # version that was already there either!
@@ -784,17 +770,14 @@ class AIPplatform:
 
         if not editable:
             # now get the version installed, because poetry add could have been for volttron-agent@latest.
-            # we need to find the specific version installed
-            cmd = ["pip", "show", agent_or_lib_name]
-            response = execute_command(cmd)
-            version = re.search(".*\nVersion: (.*)", response).groups()[0].strip()
-            site_package_dir = re.search(".*\nLocation: (.*)", response).groups()[0].strip()
-        if site_package_dir is None:
-            # we should not get here unless pip changed format of pip show output.
-            raise RuntimeError(f"Unable to find installed location of {source} based on pip show command")
-        if version is None:
-            # we should not get here unless pip changed format of pip show output.
-            raise RuntimeError(f"Unable to find installed version of {source} based on pip show command")
+            # It must be installed where the server's interpreter, which runs the agents, finds it.
+            try:
+                version, site_package_dir = installed_distribution(agent_or_lib_name)
+            except metadata.PackageNotFoundError:
+                raise RuntimeError(f"poetry installed {source}, but {agent_or_lib_name} is not in the server's "
+                                   f"environment ({sys.prefix})")
+        if site_package_dir is None or version is None:
+            raise RuntimeError(f"Unable to find the installed version and location of {source}")
 
         return agent_or_lib_name, agent_or_lib_name + "-" + version, site_package_dir
 
@@ -981,10 +964,8 @@ class AIPplatform:
             if agent_name not in uuid_name_map.values():
                 # if no other uuid has the same agent name. There was only one instance that we popped earlier
                 # so safe to uninstall source
-                execute_command([
-                    "poetry", "--directory",
-                    self._server_opts.poetry_project_path.as_posix(), "remove", agent_name[:agent_name.rfind("-")]
-                ])
+                execute_command(poetry_command("--directory", self._server_opts.poetry_project_path.as_posix(), "remove",
+                                               agent_name[:agent_name.rfind("-")]), env=poetry_environment())
         # update uuid vip id maps
         self._uuid_vip_id_map.pop(agent_uuid)
         self._vip_id_uuid_map.pop(vip_identity)
