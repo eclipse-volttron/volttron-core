@@ -47,8 +47,8 @@ import gevent
 from volttron.server import aip
 from volttron.utils import cli
 from volttron.server.containers import service_repo
-from volttron.server.environment import (environment_dependencies, environment_project, names_in, poetry_command,
-                                         poetry_environment)
+from volttron.server.environment import (environment_dependencies, environment_drift, environment_project,
+                                         local_archive_installs, names_in, poetry_command, poetry_environment)
 from volttron.server.logs import (LogLevelAction, configure_logging, early_log_buffer, log_to_file,
                                   logging_configured, logging_only_to_stderr, replay_early_logs)
 from volttron.server.server_options import ServerOptions, split_names
@@ -108,6 +108,7 @@ def run_server():
                              f"{server_options.poetry_project_path}")
     else:
         setup_poetry_project(server_options.poetry_project_path, server_options.poetry_project_exclude)
+        report_environment_drift(server_options.poetry_project_path)
 
     start_volttron_process(server_options)
 
@@ -157,6 +158,16 @@ def parse_server_args(args: list[str], server_options: ServerOptions, volttron_h
     return opts
 
 
+def report_environment_drift(python_project_path: Path, limit: int = 20):
+    """Warn about each package that differs between the environment and the platform's project (volttron-core#404):
+    the next poetry operation the platform runs changes it back."""
+    messages = environment_drift(python_project_path)
+    for message in messages[:limit]:
+        _log.warning(message)
+    if len(messages) > limit:
+        _log.warning(f"... and {len(messages) - limit} more packages differ from the platform's project")
+
+
 def setup_poetry_project(python_project_path: Path, exclude: Iterable[str] = ()):
     """Lock the poetry project in ``python_project_path``, creating it first from the running environment if there is
     none. ``exclude`` names distributions to leave out of a new project."""
@@ -202,6 +213,11 @@ def setup_poetry_project(python_project_path: Path, exclude: Iterable[str] = ())
     p = subprocess.run(poetry_command("lock", "--no-interaction", "--directory", python_project_path.as_posix()),
                        stdin=subprocess.DEVNULL, capture_output=True, text=True, env=poetry_environment())
     if p.returncode == 0:
+        for name in local_archive_installs(distributions, exclude):
+            _log.warning(f"{name} was installed from a local file, so the platform's project records it by version. "
+                         f"If the package index does not have that version, install it with vctl install-lib "
+                         f"<wheel> (which keeps a copy in $VOLTTRON_HOME/wheelhouse), or leave it out with "
+                         f"poetry-project-exclude.")
         return
     toml.unlink(missing_ok=True)
     lock.unlink(missing_ok=True)

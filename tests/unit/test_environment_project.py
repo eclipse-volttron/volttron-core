@@ -231,3 +231,104 @@ def test_exclude_is_stored_and_read_back(home):
     assert "poetry-project-exclude = dnp3py, other" in (home / "config").read_text()
     assert ServerOptions(config_file=home / "config").poetry_project_exclude == ["dnp3py", "other"]
     assert parse(home).poetry_project_exclude == ["dnp3py", "other"]
+
+
+# ------------------------------------------------------------------- local wheels and drift (volttron-core#404)
+
+def local_wheel(name, version="1.0"):
+    return FakeDistribution(name, version, {"url": f"file:///build/{name}-{version}-py3-none-any.whl",
+                                            "archive_info": {}})
+
+
+def test_local_wheel_installs_are_named_but_remote_archives_and_excluded_names_are_not():
+    dists = [local_wheel("my-lib"), local_wheel("skipped-lib"), FakeDistribution("plain", "1"),
+             FakeDistribution("remote", "1", {"url": "https://example.org/remote-1.tar.gz", "archive_info": {}})]
+    assert environment.local_archive_installs(dists, exclude=["skipped_lib"]) == ["my-lib"]
+    assert dependencies(local_wheel("my-lib", "1.2.3"))["my-lib"] == "1.2.3"        # still recorded by version
+
+
+def test_first_start_warns_about_each_local_wheel_install(tmp_path, monkeypatch, fake_environment, caplog):
+    fake_environment.append(local_wheel("my-lib"))
+    fake_poetry(monkeypatch, Completed(0), lock_text="# lock")
+    with caplog.at_level("WARNING", logger=run_server._log.name):
+        setup_poetry_project(tmp_path)
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and warnings[0].startswith("my-lib was installed from a local file")
+    assert "vctl install-lib" in warnings[0] and "poetry-project-exclude" in warnings[0]
+
+
+LOCK = '''
+[[package]]
+name = "six"
+version = "1.16.0"
+
+[[package]]
+name = "PyYAML"
+version = "6.0.2"
+
+[[package]]
+name = "gone"
+version = "2.0"
+
+[[package]]
+name = "volttron-core"
+version = "2.0.0rc40"
+source = { type = "directory", url = "/src/core" }
+
+[[package]]
+name = "windows-only"
+version = "1.0"
+markers = "sys_platform == 'nonesuch'"
+'''
+
+
+def drift(tmp_path, *dists, lock=LOCK):
+    (tmp_path / "poetry.lock").write_text(lock)
+    return environment.environment_drift(tmp_path, dists)
+
+
+def test_no_drift_when_the_environment_matches_the_project(tmp_path):
+    assert drift(tmp_path, FakeDistribution("six", "1.16.0"), FakeDistribution("pyyaml", "6.0.2"),
+                 FakeDistribution("gone", "2.0"), FakeDistribution("extra-pip-install", "9")) == []
+
+
+def test_a_package_changed_with_pip_is_reported(tmp_path):
+    messages = drift(tmp_path, FakeDistribution("six", "1.17.0"), FakeDistribution("PyYAML", "6.0.2"),
+                     FakeDistribution("gone", "2.0"))
+    assert messages == ["six is 1.17.0 in the environment but 1.16.0 in the platform's project; the next vctl "
+                        "install, install-lib or remove changes it back. Change platform packages with vctl "
+                        "install-lib."]
+
+
+def test_a_locked_package_that_is_not_installed_is_reported(tmp_path):
+    messages = drift(tmp_path, FakeDistribution("six", "1.16.0"), FakeDistribution("PyYAML", "6.0.2"))
+    assert messages == ["gone 2.0 is in the platform's project but not installed; the next vctl install, "
+                        "install-lib or remove installs it"]
+
+
+def test_checkouts_and_packages_for_other_platforms_are_not_compared(tmp_path):
+    # volttron-core is a directory source at another version; windows-only's marker does not apply here.
+    messages = drift(tmp_path, FakeDistribution("six", "1.16.0"), FakeDistribution("PyYAML", "6.0.2"),
+                     FakeDistribution("gone", "2.0"), FakeDistribution("volttron-core", "2.0.0rc41"))
+    assert messages == []
+
+
+def test_versions_are_compared_normalized(tmp_path):
+    lock = '[[package]]\nname = "thing"\nversion = "2.0.0rc1"\n'
+    assert drift(tmp_path, FakeDistribution("thing", "2.0.0-rc.1"), lock=lock) == []
+
+
+def test_no_lock_file_means_nothing_to_compare_and_a_bad_one_is_reported(tmp_path):
+    assert environment.environment_drift(tmp_path, []) == []
+    (tmp_path / "poetry.lock").write_text("this is [not toml")
+    [message] = environment.environment_drift(tmp_path, [])
+    assert message.startswith("cannot compare the environment with the platform's project")
+
+
+def test_the_start_up_report_is_capped(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(run_server, "environment_drift", lambda path: [f"m{i}" for i in range(25)])
+    with caplog.at_level("WARNING", logger=run_server._log.name):
+        run_server.report_environment_drift(tmp_path, limit=20)
+    messages = [r.getMessage() for r in caplog.records]
+    assert messages[:20] == [f"m{i}" for i in range(20)] and messages[20] == "... and 5 more packages differ from " \
+                                                                             "the platform's project"

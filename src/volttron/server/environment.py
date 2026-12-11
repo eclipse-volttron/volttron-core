@@ -35,6 +35,7 @@ import os
 import re
 import sys
 from importlib import metadata
+from pathlib import Path
 from typing import Iterable, Mapping
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
@@ -174,3 +175,83 @@ def installed_distribution(name: str) -> tuple[str, str]:
     importlib.invalidate_caches()
     dist = metadata.distribution(name)
     return dist.version, str(dist.locate_file(""))
+
+
+def local_archive_installs(distributions: Iterable[metadata.Distribution], exclude: Iterable[str] = ()) -> list[str]:
+    """The distributions installed from a local file (``pip install ./x.whl``), which the project records by version
+    because the file cannot be relied on to still exist. Excluded names are left out."""
+    excluded = {canonical_name(name) for name in (*ALWAYS_EXCLUDED, *exclude)}
+    names = {}
+    for dist in distributions:
+        name = dist.metadata["Name"]
+        if not name or canonical_name(name) in excluded:
+            continue
+        text = dist.read_text("direct_url.json")
+        info = json.loads(text) if text else {}
+        if "archive_info" in info and info.get("url", "").startswith("file:"):
+            names.setdefault(canonical_name(name), name)
+    return [names[key] for key in sorted(names)]
+
+
+# The poetry operations that bring the environment back to the platform's project.
+_RESTORING = "the next vctl install, install-lib or remove"
+
+
+def environment_drift(project_dir: str | Path,
+                      distributions: Iterable[metadata.Distribution] | None = None) -> list[str]:
+    """Where the environment differs from the platform's project (``poetry.lock``), as one message per package.
+
+    Every poetry operation the platform runs brings the environment back to the project, so a package changed with
+    pip after the first start is changed back silently by the next agent install. Packages from a directory or git
+    source are not compared (their version follows the checkout), nor are those whose markers do not apply here.
+    Packages installed but not in the project are left alone, as poetry leaves them. Never raises: an unreadable lock
+    file is reported as a message.
+    """
+    from packaging.markers import InvalidMarker, Marker
+    from packaging.version import InvalidVersion, Version
+    try:
+        import tomllib
+    except ImportError:    # Python 3.10
+        import tomli as tomllib
+
+    lock = Path(project_dir) / "poetry.lock"
+    if not lock.is_file():
+        return []
+    try:
+        packages = tomllib.loads(lock.read_text()).get("package", [])
+    except (OSError, ValueError) as e:
+        return [f"cannot compare the environment with the platform's project: {lock}: {e}"]
+    installed: dict[str, str] = {}
+    for dist in (metadata.distributions() if distributions is None else distributions):
+        name = dist.metadata["Name"]
+        if name:
+            installed.setdefault(canonical_name(name), dist.version)
+
+    def same(a: str, b: str) -> bool:
+        try:
+            return Version(a) == Version(b)
+        except InvalidVersion:
+            return a == b
+
+    messages = []
+    for package in packages:
+        if package.get("source", {}).get("type") in ("directory", "git"):
+            continue
+        markers = package.get("markers")
+        if isinstance(markers, str) and markers:
+            try:
+                if not Marker(markers).evaluate():
+                    continue
+            except InvalidMarker:
+                pass
+        name, locked = package.get("name"), package.get("version")
+        if not name or not locked:
+            continue
+        current = installed.get(canonical_name(name))
+        if current is None:
+            messages.append(f"{name} {locked} is in the platform's project but not installed; {_RESTORING} "
+                            "installs it")
+        elif not same(current, locked):
+            messages.append(f"{name} is {current} in the environment but {locked} in the platform's project; "
+                            f"{_RESTORING} changes it back. Change platform packages with vctl install-lib.")
+    return messages
