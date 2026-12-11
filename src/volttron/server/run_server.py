@@ -107,7 +107,8 @@ def run_server():
 
 def parse_server_args(args: list[str], server_options: ServerOptions, volttron_home: Path) -> argparse.Namespace:
     """Parse the server's command line, with ``$VOLTTRON_HOME/config`` read as well unless ``SKIP_VOLTTRON_CONFIG``
-    is set. Command-line values take precedence over the config file's."""
+    is set. A single-valued option given on the command line takes precedence over the config file's; ``--address``
+    is combined with the config file's addresses instead."""
     parser = build_arg_parser(server_options)
     conf = os.path.join(volttron_home, "config")
     if os.path.exists(conf) and "SKIP_VOLTTRON_CONFIG" not in os.environ:

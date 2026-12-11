@@ -28,11 +28,11 @@ def test_verbosity_combines(parser):
     assert parser.parse_args(["-vvq", "status"]).verboseness == 20
 
 
-def test_json_is_a_top_level_option(parser, capsys):
+def test_json_is_a_top_level_option(parser):
     assert parser.parse_args(["--json", "status"]).json is True
-    with pytest.raises(SystemExit) as exit:
+    with pytest.raises(SystemExit) as exc_info:
         parser.parse_args(["status", "--json"])
-    assert exit.value.code == 2
+    assert exc_info.value.code == 2
 
 
 @pytest.mark.parametrize("args", [["--json", "install", "x"], ["install", "x", "--json"]])
@@ -46,20 +46,29 @@ def test_install_json_defaults_off(parser):
 
 
 def test_abbreviations_are_rejected(parser):
-    with pytest.raises(SystemExit) as exit:
+    with pytest.raises(SystemExit) as exc_info:
         parser.parse_args(["--tim", "5", "status"])
-    assert exit.value.code == 2
+    assert exc_info.value.code == 2
 
 
 def test_errors_print_the_message_then_the_full_help(parser, capsys):
-    with pytest.raises(SystemExit) as exit:
+    with pytest.raises(SystemExit) as exc_info:
         parser.parse_args(["nosuchcmd"])
-    assert exit.value.code == 2
+    assert exc_info.value.code == 2
     out = capsys.readouterr()
     assert out.err.startswith("error:") and "invalid choice: 'nosuchcmd'" in out.err
     assert "usage:" in out.out and "commands:" in out.out
 
 
-def test_core_commands_are_registered(parser):
-    commands = set(parser._subparsers._group_actions[0].choices)
+def test_core_commands_are_registered(parser, vctl_commands):
+    commands = vctl_commands(parser)
     assert {"status", "install", "start", "stop", "config", "rpc", "publish", "subscribe", "shutdown"} <= commands
+
+
+def test_global_options_go_before_the_command(parser, capsys):
+    # A top-level option after the command is not the command's option. vctl status has no -v of its own.
+    assert parser.parse_args(["-v", "status"]).verboseness == 20
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["status", "-v"])
+    assert exc_info.value.code == 2
+    assert "unrecognized arguments: -v" in capsys.readouterr().err

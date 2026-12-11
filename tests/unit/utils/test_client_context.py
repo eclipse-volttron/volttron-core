@@ -41,8 +41,9 @@ def undocontext():
     ClientContext.__volttron_home__ = None
 
 
-def test_default_VOLTTRON_HOME(undocontext, monkeypatch):
+def test_default_VOLTTRON_HOME(undocontext, monkeypatch, tmp_path):
     monkeypatch.delenv("VOLTTRON_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))       # the default home is created: not in the real home directory
     # must be ~/.volttron as default
     path = Path("~/.volttron").expanduser().resolve()
 

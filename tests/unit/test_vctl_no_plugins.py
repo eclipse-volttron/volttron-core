@@ -42,30 +42,28 @@ def no_vctl_plugins(monkeypatch):
     sys.modules.update(cached)
 
 
-def _vctl_commands(parser):
-    return set(parser._subparsers._group_actions[0].choices)
-
-
 def test_import_vctl_raises_when_no_plugins_installed(no_vctl_plugins):
     """Without plugins the optional namespace is missing: importing it raises ``ModuleNotFoundError``."""
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module(PLUGIN_NAMESPACE)
 
 
-def test_vctl_subparser_registry_is_empty_when_no_plugins_installed(no_vctl_plugins, tmp_path):
+def test_vctl_subparser_registry_is_empty_when_no_plugins_installed(no_vctl_plugins, tmp_path, vctl_commands):
     """Building vctl's parser without plugins registers no plugin and adds no plugin command."""
     from volttron.client.commands.control import build_parser
     from volttron.client.decorators import vctl_subparser
 
     parser = build_parser(str(tmp_path))
     assert vctl_subparser.registry == {}
-    assert not {"auth", "authz"} & _vctl_commands(parser)
+    assert not {"auth", "authz"} & vctl_commands(parser)
 
 
-def test_control_flow_handles_missing_vctl_namespace_gracefully(no_vctl_plugins, tmp_path):
+def test_control_flow_handles_missing_vctl_namespace_gracefully(no_vctl_plugins, tmp_path, vctl_commands):
     """vctl's plugin discovery catches the missing namespace, and the core commands still parse."""
     from volttron.client.commands.control import build_parser
 
     parser = build_parser(str(tmp_path))
-    assert {"status", "install", "config", "start", "stop"} <= _vctl_commands(parser)
+    commands = vctl_commands(parser)
+    assert {"status", "install", "config", "start", "stop"} <= commands
+    assert not {"auth", "authz"} & commands             # the hook hid them, even where volttron-lib-auth is installed
     assert parser.parse_args(["status"]).func.__name__ == "status_agents"
