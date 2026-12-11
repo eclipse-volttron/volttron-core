@@ -289,28 +289,66 @@ def drift(tmp_path, *dists, lock=LOCK):
 
 def test_no_drift_when_the_environment_matches_the_project(tmp_path):
     assert drift(tmp_path, FakeDistribution("six", "1.16.0"), FakeDistribution("pyyaml", "6.0.2"),
-                 FakeDistribution("gone", "2.0"), FakeDistribution("extra-pip-install", "9")) == []
+                 FakeDistribution("gone", "2.0"), editable("volttron-core", "/src/core", "2.0.0rc40"), FakeDistribution("extra-pip-install", "9")) == []
 
 
 def test_a_package_changed_with_pip_is_reported(tmp_path):
     messages = drift(tmp_path, FakeDistribution("six", "1.17.0"), FakeDistribution("PyYAML", "6.0.2"),
-                     FakeDistribution("gone", "2.0"))
+                     FakeDistribution("gone", "2.0"), editable("volttron-core", "/src/core", "2.0.0rc40"))
     assert messages == ["six is 1.17.0 in the environment but 1.16.0 in the platform's project; the next vctl "
                         "install, install-lib or remove changes it back. Change platform packages with vctl "
                         "install-lib."]
 
 
 def test_a_locked_package_that_is_not_installed_is_reported(tmp_path):
-    messages = drift(tmp_path, FakeDistribution("six", "1.16.0"), FakeDistribution("PyYAML", "6.0.2"))
+    messages = drift(tmp_path, FakeDistribution("six", "1.16.0"), FakeDistribution("PyYAML", "6.0.2"), editable("volttron-core", "/src/core", "2.0.0rc40"))
     assert messages == ["gone 2.0 is in the platform's project but not installed; the next vctl install, "
                         "install-lib or remove installs it"]
 
 
-def test_checkouts_and_packages_for_other_platforms_are_not_compared(tmp_path):
-    # volttron-core is a directory source at another version; windows-only's marker does not apply here.
+def test_a_checkouts_version_and_packages_for_other_platforms_are_not_compared(tmp_path):
+    # volttron-core is the locked checkout at another version; windows-only's marker does not apply here.
     messages = drift(tmp_path, FakeDistribution("six", "1.16.0"), FakeDistribution("PyYAML", "6.0.2"),
-                     FakeDistribution("gone", "2.0"), FakeDistribution("volttron-core", "2.0.0rc41"))
+                     FakeDistribution("gone", "2.0"), editable("volttron-core", "/src/core", "2.0.0rc41"))
     assert messages == []
+
+
+def test_an_editable_install_the_project_records_from_the_index_is_reported(tmp_path):
+    # The project took volttron-core from the index; the environment has a checkout of the same version. The next
+    # poetry operation would replace the checkout with the index's copy.
+    lock = '[[package]]\nname = "volttron-core"\nversion = "2.0.0rc40"\n'
+    [message] = drift(tmp_path, editable("volttron-core", "/src/core", "2.0.0rc40"), lock=lock)
+    assert message.startswith("volttron-core is installed from directory /src/core but the platform's project "
+                              "records it from the package index; the next vctl install, install-lib or remove "
+                              "replaces it")
+
+
+def test_a_checkout_at_another_path_or_an_index_install_of_a_locked_checkout_is_reported(tmp_path):
+    lock = '[[package]]\nname = "volttron-core"\nversion = "2.0.0rc40"\nsource = { type = "directory", url = "/src/core" }\n'
+    [moved] = drift(tmp_path, editable("volttron-core", "/elsewhere/core", "2.0.0rc40"), lock=lock)
+    assert "installed from directory /elsewhere/core" in moved and "records it from directory /src/core" in moved
+    [from_index] = drift(tmp_path, FakeDistribution("volttron-core", "2.0.0rc40"), lock=lock)
+    assert from_index.startswith("volttron-core is installed from the package index but the platform's project "
+                                 "records it from directory /src/core")
+
+
+def test_a_relative_locked_path_and_a_named_index_are_understood(tmp_path):
+    (tmp_path / "src" / "agent").mkdir(parents=True)
+    lock = ('[[package]]\nname = "agent"\nversion = "1.0"\nsource = { type = "directory", url = "src/agent" }\n\n'
+            '[[package]]\nname = "testpkg"\nversion = "0.1"\n'
+            'source = { type = "legacy", url = "https://test.pypi.org/simple", reference = "test-pypi" }\n')
+    assert drift(tmp_path, editable("agent", str(tmp_path / "src" / "agent")), FakeDistribution("testpkg", "0.1"),
+                 lock=lock) == []
+
+
+def test_a_locked_wheel_file_is_compared_by_path_and_version(tmp_path):
+    lock = ('[[package]]\nname = "my-lib"\nversion = "1.0"\n'
+            'source = { type = "file", url = "/home/wheelhouse/my_lib-1.0-py3-none-any.whl" }\n')
+    wheel = FakeDistribution("my-lib", "1.0", {"url": "file:///home/wheelhouse/my_lib-1.0-py3-none-any.whl",
+                                                "archive_info": {}})
+    assert drift(tmp_path, wheel, lock=lock) == []
+    [message] = drift(tmp_path, FakeDistribution("my-lib", "1.0"), lock=lock)
+    assert "installed from the package index" in message and "file /home/wheelhouse" in message
 
 
 def test_versions_are_compared_normalized(tmp_path):
