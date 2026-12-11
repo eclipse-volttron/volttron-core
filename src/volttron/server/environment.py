@@ -202,10 +202,12 @@ def environment_drift(project_dir: str | Path,
     """Where the environment differs from the platform's project (``poetry.lock``), as one message per package.
 
     Every poetry operation the platform runs brings the environment back to the project, so a package changed with
-    pip after the first start is changed back silently by the next agent install. Packages from a directory or git
-    source are not compared (their version follows the checkout), nor are those whose markers do not apply here.
-    Packages installed but not in the project are left alone, as poetry leaves them. Never raises: an unreadable lock
-    file is reported as a message.
+    pip after the first start is changed back silently by the next agent install. Two kinds of difference count:
+    where a package comes from (the index, a directory, a file, a git repository), compared with where it was
+    installed from; and, for packages from an index or a file, the version. A directory or git package's version
+    follows its checkout and is not compared. Packages whose markers do not apply here are skipped, and packages
+    installed but not in the project are left alone, as poetry leaves them. Never raises: an unreadable lock file is
+    reported as a message.
     """
     from packaging.markers import InvalidMarker, Marker
     from packaging.version import InvalidVersion, Version
@@ -221,11 +223,11 @@ def environment_drift(project_dir: str | Path,
         packages = tomllib.loads(lock.read_text()).get("package", [])
     except (OSError, ValueError) as e:
         return [f"cannot compare the environment with the platform's project: {lock}: {e}"]
-    installed: dict[str, str] = {}
+    installed: dict[str, metadata.Distribution] = {}
     for dist in (metadata.distributions() if distributions is None else distributions):
         name = dist.metadata["Name"]
         if name:
-            installed.setdefault(canonical_name(name), dist.version)
+            installed.setdefault(canonical_name(name), dist)
 
     def same(a: str, b: str) -> bool:
         try:
@@ -235,8 +237,6 @@ def environment_drift(project_dir: str | Path,
 
     messages = []
     for package in packages:
-        if package.get("source", {}).get("type") in ("directory", "git"):
-            continue
         markers = package.get("markers")
         if isinstance(markers, str) and markers:
             try:
@@ -247,11 +247,55 @@ def environment_drift(project_dir: str | Path,
         name, locked = package.get("name"), package.get("version")
         if not name or not locked:
             continue
-        current = installed.get(canonical_name(name))
-        if current is None:
+        dist = installed.get(canonical_name(name))
+        if dist is None:
             messages.append(f"{name} {locked} is in the platform's project but not installed; {_RESTORING} "
                             "installs it")
-        elif not same(current, locked):
-            messages.append(f"{name} is {current} in the environment but {locked} in the platform's project; "
+            continue
+        here, there = _installed_source(dist), _locked_source(package, Path(project_dir))
+        if here != there:
+            messages.append(f"{name} is installed from {_describe(here)} but the platform's project records it from "
+                            f"{_describe(there)}; {_RESTORING} replaces it. Change platform packages with vctl "
+                            "install-lib.")
+        elif there[0] in ("index", "file", "url") and not same(dist.version, locked):
+            messages.append(f"{name} is {dist.version} in the environment but {locked} in the platform's project; "
                             f"{_RESTORING} changes it back. Change platform packages with vctl install-lib.")
     return messages
+
+
+def _resolved(path: str, base: Path | None = None) -> str:
+    p = Path(path)
+    return str(((base / p) if base is not None and not p.is_absolute() else p).resolve())
+
+
+def _installed_source(dist: metadata.Distribution) -> tuple[str, str | None]:
+    """Where a distribution was installed from, from its ``direct_url.json``: ``("index", None)``, or a kind
+    (``directory``, ``git``, ``vcs``, ``file``, ``url``) and its location."""
+    text = dist.read_text("direct_url.json")
+    info = json.loads(text) if text else {}
+    url = info.get("url", "")
+    if not url:
+        return "index", None
+    local = url.startswith("file:")
+    if "dir_info" in info:
+        return "directory", _resolved(_path_from_url(url)) if local else url
+    if "vcs_info" in info:
+        return ("git" if info["vcs_info"].get("vcs") == "git" else "vcs"), url
+    return ("file", _resolved(_path_from_url(url))) if local else ("url", url)
+
+
+def _locked_source(package: Mapping, project_dir: Path) -> tuple[str, str | None]:
+    """Where ``poetry.lock`` takes a package from, in the terms of :func:`_installed_source`. A package without a
+    source, or from a named index such as test-pypi (``legacy``), comes from an index."""
+    source = package.get("source") or {}
+    kind, url = source.get("type"), source.get("url")
+    if kind in (None, "legacy"):
+        return "index", None
+    if kind in ("directory", "file") and url:
+        return kind, _resolved(url, project_dir)
+    return kind, url
+
+
+def _describe(source: tuple[str, str | None]) -> str:
+    kind, where = source
+    return "the package index" if kind == "index" else f"{kind} {where}"
