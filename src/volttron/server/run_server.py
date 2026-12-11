@@ -22,12 +22,11 @@
 # ===----------------------------------------------------------------------===
 # }}}
 
-from gevent import monkey
+from volttron.patching import monkey_patch
+
+monkey_patch()     # before anything else is imported: the patches every VOLTTRON process applies
 
 from volttron.types import MessageBusStopHandler
-
-monkey.patch_socket()
-monkey.patch_ssl()
 import subprocess
 import argparse
 import importlib
