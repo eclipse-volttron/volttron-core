@@ -83,3 +83,14 @@ def create_volttron_home_mod_scope(monkeypatch):
     yield volttron_home.strip()
 
     shutil.rmtree(volttron_home, ignore_errors=True)
+
+
+@pytest.fixture
+def vctl_commands():
+    """The command names of a vctl parser. argparse has no public way to list subcommands, so this one helper reads
+    its private ``_subparsers`` attribute."""
+
+    def commands(parser) -> set[str]:
+        return set(parser._subparsers._group_actions[0].choices)
+
+    return commands
