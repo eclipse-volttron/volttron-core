@@ -21,9 +21,9 @@
 #
 # ===----------------------------------------------------------------------===
 # }}}
-from gevent import monkey
+from volttron.patching import monkey_patch
 
-monkey.patch_all()
+monkey_patch()
 import argparse
 import collections
 import logging

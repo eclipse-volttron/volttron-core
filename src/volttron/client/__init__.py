@@ -24,25 +24,9 @@
 """ Core package."""
 from typing import List
 
-from gevent import monkey
+from volttron.patching import monkey_patch
 
-# At this point these are the only things that need to be patched
-# and the server and client are working harmoniously with this.
-patches = [
-    ('ssl', monkey.patch_ssl),
-    ('socket', monkey.patch_socket),
-    ('os', monkey.patch_os),
-    # With os patched, gevent (25.8.1 and later) closes pipe ends through the hub, so subprocess must be
-    # patched too: otherwise Popen blocks reading its error pipe for the hub that never runs, and every
-    # subprocess call hangs (seen as agent installs timing out after 'poetry add').
-    ('subprocess', monkey.patch_subprocess),
-]
-
-# patch modules if necessary.  Only if the module hasn't been patched before.
-# this could happen if the server code uses the client (which it does).
-for module, fn in patches:
-    if not monkey.is_module_patched(module):
-        fn()
+monkey_patch()     # before anything else is imported: the patches every VOLTTRON process applies
 
 from urllib.parse import urlparse
 
