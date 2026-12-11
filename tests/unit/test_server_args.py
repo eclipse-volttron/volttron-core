@@ -72,32 +72,25 @@ def test_command_line_addresses_are_added_to_the_config_addresses(home):
     assert list(dict.fromkeys(opts.address)) == ["tcp://127.0.0.1:1111", "tcp://127.0.0.1:2222"]
 
 
-# What a boolean in the config file means. Rows marked CHANGES_WITH_376 are where today's parser differs: it reads
-# every value as true except a few false spellings, so "off" means on.
-CHANGES_WITH_376 = pytest.mark.xfail(strict=True, reason="today's parser differs; the argparse server (#376) fixes it")
-
-
+# What a boolean in the config file means. Before the argparse server any value but a few false spellings was true,
+# so "off" and typos meant on.
 @pytest.mark.parametrize("value, expected", [
     *[(value, True) for value in ("True", "true", "TRUE", "yes", "on", "1", "t", "y", "")],
     *[(value, False) for value in ("False", "false", "FALSE", "no", "0", "f", "n")],
-    pytest.param("off", False, marks=CHANGES_WITH_376),
+    ("off", False),
 ])
 def test_config_booleans(home, value, expected):
     opts = parse(home, config=f"[volttron]\nenable-federation = {value}\nautostart = {value}\n")
     assert opts.enable_federation is expected and opts.autostart is expected
 
 
-@CHANGES_WITH_376
 def test_a_config_boolean_that_is_not_one_stops_with_file_and_key(home, capsys):
-    # Today any other text, a typo included, means true.
     with pytest.raises(SystemExit) as exc_info:
         parse(home, config="[volttron]\nautostart = banana\n")
     assert exc_info.value.code == 2 and "autostart" in capsys.readouterr().err
 
 
-@CHANGES_WITH_376
 def test_a_flag_without_an_inverse_can_be_switched_off_in_the_config(home):
-    # Today "monitor = False" stops the parser: "option cannot be inverted".
     assert parse(home, config="[volttron]\nmonitor = False\n").monitor is False
 
 
@@ -131,12 +124,8 @@ def test_skip_volttron_config_skips_only_the_parser_pass(home, monkeypatch):
     monkeypatch.setenv("SKIP_VOLTTRON_CONFIG", "1")
     opts = parse(home, config=CONFIG)
     assert opts.instance_name == "fromconfig"
-    assert opts.address == ["tcp://127.0.0.1:1111"]          # once, from the defaults; read again it would be twice
+    assert opts.address == ["tcp://127.0.0.1:1111"]
     parse(home, config="[volttron]\nnot-a-key = 1\n")         # an unknown key stops only the parser's pass
-
-
-def test_without_skip_the_parser_reads_the_config_again(home):
-    assert parse(home, config=CONFIG).address == ["tcp://127.0.0.1:1111", "tcp://127.0.0.1:1111"]
 
 
 def test_agent_isolation_mode_from_the_command_line_or_config(home):
