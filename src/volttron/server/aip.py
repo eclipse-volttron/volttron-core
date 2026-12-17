@@ -750,7 +750,7 @@ class AIPplatform:
             # if we are here we succeeded installing some compatible version of the package.
             # Now find agent version installed
         except RuntimeError as e:
-            _log.error("Install agent failed", e)
+            _log.error(f"Install agent failed: {e}")
             if force and current_version:
                 _log.info("--force was used. Attempting to reinstall agent/library version that was previously "
                           f"present in env ({agent_or_lib_name}=={current_version})")
@@ -764,7 +764,7 @@ class AIPplatform:
                     raise RuntimeError(
                         "ERROR: --force was used. we successfully uninstalled current version of agent/library"
                         f"{agent_or_lib_name}=={current_version}. But there was error installing {source} and "
-                        f"we are unable to reinstall current version either. \n", e)
+                        f"we are unable to reinstall current version either. \n{e}")
             else:
                 raise e
 
