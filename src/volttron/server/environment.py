@@ -34,6 +34,7 @@ import json
 import os
 import re
 import sys
+from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
 from typing import Iterable, Mapping
@@ -193,74 +194,165 @@ def local_archive_installs(distributions: Iterable[metadata.Distribution], exclu
     return [names[key] for key in sorted(names)]
 
 
-# The poetry operations that bring the environment back to the platform's project.
-_RESTORING = "the next vctl install, install-lib or remove"
+@dataclass(frozen=True)
+class Drift:
+    """One package whose installation differs from the platform's project (``poetry.lock``).
 
-
-def environment_drift(project_dir: str | Path,
-                      distributions: Iterable[metadata.Distribution] | None = None) -> list[str]:
-    """Where the environment differs from the platform's project (``poetry.lock``), as one message per package.
-
-    Every poetry operation the platform runs brings the environment back to the project, so a package changed with
-    pip after the first start is changed back silently by the next agent install. Two kinds of difference count:
-    where a package comes from (the index, a directory, a file, a git repository), compared with where it was
-    installed from; and, for packages from an index or a file, the version. A directory or git package's version
-    follows its checkout and is not compared. Packages whose markers do not apply here are skipped, and packages
-    installed but not in the project are left alone, as poetry leaves them. Never raises: an unreadable lock file is
-    reported as a message.
+    ``kind`` is ``upgrade`` or ``downgrade`` (the installed version is newer or older, from the same source),
+    ``changed`` (a version that cannot be ordered), ``source`` (installed from somewhere other than the project
+    records) or ``missing`` (in the project, not installed). ``add`` is what ``poetry add`` takes to record the
+    installed package: a requirement, or a path, git or file location, with ``editable`` for a develop install.
     """
-    from packaging.markers import InvalidMarker, Marker
-    from packaging.version import InvalidVersion, Version
+    name: str
+    kind: str
+    locked_version: str
+    installed_version: str | None = None
+    locked_source: tuple[str, str | None] = ("index", None)
+    installed_source: tuple[str, str | None] | None = None
+    add: tuple[str, ...] = ()
+    editable: bool = False
+
+    def describe(self) -> str:
+        if self.kind == "missing":
+            return f"{self.name} {self.locked_version} is in the platform's project but not installed"
+        if self.kind == "source":
+            return (f"{self.name} is installed from {_describe(self.installed_source)} but the platform's project "
+                    f"records it from {_describe(self.locked_source)}")
+        return (f"{self.name} is {self.installed_version} in the environment and {self.locked_version} in the "
+                f"platform's project")
+
+
+def read_lock(project_dir: str | Path) -> list[dict]:
+    """The packages of the project's ``poetry.lock`` (none if there is no lock file). Raises ``OSError`` or
+    ``ValueError`` for an unreadable one."""
     try:
         import tomllib
     except ImportError:    # Python 3.10
         import tomli as tomllib
-
     lock = Path(project_dir) / "poetry.lock"
     if not lock.is_file():
         return []
-    try:
-        packages = tomllib.loads(lock.read_text()).get("package", [])
-    except (OSError, ValueError) as e:
-        return [f"cannot compare the environment with the platform's project: {lock}: {e}"]
+    return tomllib.loads(lock.read_text()).get("package", [])
+
+
+def _applies(markers) -> bool:
+    """Whether a dependency or package marker holds for this interpreter; an unreadable marker counts as holding."""
+    from packaging.markers import InvalidMarker, Marker
+    if isinstance(markers, str) and markers:
+        try:
+            return Marker(markers).evaluate()
+        except InvalidMarker:
+            return True
+    return True
+
+
+def find_drift(project_dir: str | Path, distributions: Iterable[metadata.Distribution] | None = None) -> list[Drift]:
+    """Where the environment differs from the platform's project (``poetry.lock``), one entry per package.
+
+    Two kinds of difference count: where a package comes from (the index, a directory, a file, a git repository),
+    compared with where it was installed from; and, for packages from an index or a file, the version. A directory
+    or git package's version follows its checkout and is not compared. Packages whose markers do not apply here are
+    skipped, and packages installed but not in the project are left alone, as poetry leaves them. Raises ``OSError``
+    or ``ValueError`` if the lock file cannot be read.
+    """
+    from packaging.version import InvalidVersion, Version
+
+    packages = read_lock(project_dir)
     installed: dict[str, metadata.Distribution] = {}
     for dist in (metadata.distributions() if distributions is None else distributions):
         name = dist.metadata["Name"]
         if name:
             installed.setdefault(canonical_name(name), dist)
 
-    def same(a: str, b: str) -> bool:
-        try:
-            return Version(a) == Version(b)
-        except InvalidVersion:
-            return a == b
-
-    messages = []
+    drifts = []
     for package in packages:
-        markers = package.get("markers")
-        if isinstance(markers, str) and markers:
-            try:
-                if not Marker(markers).evaluate():
-                    continue
-            except InvalidMarker:
-                pass
+        if not _applies(package.get("markers")):
+            continue
         name, locked = package.get("name"), package.get("version")
         if not name or not locked:
             continue
+        there = _locked_source(package, Path(project_dir))
         dist = installed.get(canonical_name(name))
         if dist is None:
-            messages.append(f"{name} {locked} is in the platform's project but not installed; {_RESTORING} "
-                            "installs it")
+            drifts.append(Drift(name, "missing", locked, locked_source=there))
             continue
-        here, there = _installed_source(dist), _locked_source(package, Path(project_dir))
+        here = _installed_source(dist)
+        common = dict(name=name, locked_version=locked, installed_version=dist.version, locked_source=there,
+                      installed_source=here)
         if here != there:
-            messages.append(f"{name} is installed from {_describe(here)} but the platform's project records it from "
-                            f"{_describe(there)}; {_RESTORING} replaces it. Change platform packages with vctl "
-                            "install-lib.")
-        elif there[0] in ("index", "file", "url") and not same(dist.version, locked):
-            messages.append(f"{name} is {dist.version} in the environment but {locked} in the platform's project; "
-                            f"{_RESTORING} changes it back. Change platform packages with vctl install-lib.")
-    return messages
+            add, editable = _add_arguments(dist, name, here)
+            drifts.append(Drift(kind="source", add=add, editable=editable, **common))
+        elif there[0] in ("index", "file", "url"):
+            try:
+                a, b = Version(dist.version), Version(locked)
+            except InvalidVersion:
+                a = b = None
+                kind = "changed" if dist.version != locked else None
+            else:
+                kind = None if a == b else "upgrade" if a > b else "downgrade"
+            if kind:
+                add, editable = _add_arguments(dist, name, here)
+                drifts.append(Drift(kind=kind, add=add, editable=editable, **common))
+    return drifts
+
+
+def locked_dependents(project_dir: str | Path, names: Iterable[str],
+                      distributions: Iterable[metadata.Distribution] | None = None) -> dict[str, list[str]]:
+    """The installed packages that the project records as requiring each of ``names`` (on this interpreter): the
+    ones a package's removal would break. Optional dependencies do not count."""
+    targets = {canonical_name(name) for name in names}
+    present = {canonical_name(d.metadata["Name"]) for d in (metadata.distributions() if distributions is None
+                                                            else distributions) if d.metadata["Name"]}
+    found: dict[str, set[str]] = {}
+    for package in read_lock(project_dir):
+        owner = package.get("name")
+        if not owner or canonical_name(owner) not in present or not _applies(package.get("markers")):
+            continue
+        for dependency, spec in (package.get("dependencies") or {}).items():
+            key = canonical_name(dependency)
+            if key not in targets or key == canonical_name(owner):
+                continue
+            for entry in (spec if isinstance(spec, list) else [spec]):
+                if isinstance(entry, dict) and (entry.get("optional") or not _applies(entry.get("markers"))):
+                    continue
+                found.setdefault(key, set()).add(owner)
+    return {name: sorted(found.get(canonical_name(name), ())) for name in names}
+
+
+def project_dependency_names(project_dir: str | Path) -> set[str]:
+    """The canonical names of the packages the project's ``pyproject.toml`` lists itself, in either layout
+    (``[tool.poetry.dependencies]`` or PEP 621 ``[project].dependencies``). Packages that are only in the lock, as
+    something else's dependency, are not among them."""
+    try:
+        import tomllib
+    except ImportError:    # Python 3.10
+        import tomli as tomllib
+    text = tomllib.loads((Path(project_dir) / "pyproject.toml").read_text())
+    names = {canonical_name(n) for n in text.get("tool", {}).get("poetry", {}).get("dependencies", {})}
+    for requirement in text.get("project", {}).get("dependencies", []):
+        match = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", requirement)
+        if match:
+            names.add(canonical_name(match[1]))
+    names.discard("python")
+    return names
+
+
+def _add_arguments(dist: metadata.Distribution, name: str, source: tuple[str, str | None]) -> tuple[tuple[str, ...], bool]:
+    """What ``poetry add`` takes to record ``dist``, installed from ``source``, and whether it is an editable
+    (develop) install."""
+    kind, where = source
+    if kind == "index":
+        return (f"{name}=={dist.version}", ), False
+    text = dist.read_text("direct_url.json")
+    info = json.loads(text) if text else {}
+    if kind == "directory":
+        return (where, ), bool(info.get("dir_info", {}).get("editable"))
+    if kind == "git":
+        spec = f"git+{where}@{info['vcs_info'].get('commit_id', '')}"
+        if info.get("subdirectory"):
+            spec += f"#subdirectory={info['subdirectory']}"
+        return (spec, ), False
+    return (where, ), False
 
 
 def _resolved(path: str, base: Path | None = None) -> str:

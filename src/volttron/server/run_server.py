@@ -47,8 +47,9 @@ import gevent
 from volttron.server import aip
 from volttron.utils import cli
 from volttron.server.containers import service_repo
-from volttron.server.environment import (environment_dependencies, environment_drift, environment_project,
-                                         local_archive_installs, names_in, poetry_command, poetry_environment)
+from volttron.server.environment import (environment_dependencies, environment_project, local_archive_installs,
+                                         names_in, poetry_command, poetry_environment)
+from volttron.server.environment_changes import EnvironmentChangesRefused, reconcile_environment
 from volttron.server.logs import (LogLevelAction, configure_logging, early_log_buffer, log_to_file,
                                   logging_configured, logging_only_to_stderr, replay_early_logs)
 from volttron.server.server_options import ServerOptions, split_names
@@ -97,6 +98,9 @@ def run_server():
     # Before anything else runs (storing the options, the poetry project), so its errors reach the configured log.
     configure_server_logging(opts)
     dev_mode = opts.dev_mode
+    # One-shot decisions about a changed environment: never kept in the server options or stored with them.
+    accept_env_changes = opts.__dict__.pop("accept_env_changes", False)
+    repair_missing = opts.__dict__.pop("repair_missing", False)
     # Update the server options with the command line parameter options.
     server_options.update(opts)
     server_options.store()
@@ -108,7 +112,12 @@ def run_server():
                              f"{server_options.poetry_project_path}")
     else:
         setup_poetry_project(server_options.poetry_project_path, server_options.poetry_project_exclude)
-        report_environment_drift(server_options.poetry_project_path)
+        try:
+            reconcile_environment(server_options.poetry_project_path, accept=accept_env_changes,
+                                  repair=repair_missing)
+        except EnvironmentChangesRefused as e:
+            _log.error(str(e))
+            sys.exit(1)
 
     start_volttron_process(server_options)
 
@@ -161,16 +170,6 @@ def parse_server_args(args: list[str], server_options: ServerOptions, volttron_h
     except ValueError:
         parser.error(f"--agent-isolation-mode expects True or False, not {opts.agent_isolation_mode!r}")
     return opts
-
-
-def report_environment_drift(python_project_path: Path, limit: int = 20):
-    """Warn about each package that differs between the environment and the platform's project (volttron-core#404):
-    the next poetry operation the platform runs changes it back."""
-    messages = environment_drift(python_project_path)
-    for message in messages[:limit]:
-        _log.warning(message)
-    if len(messages) > limit:
-        _log.warning(f"... and {len(messages) - limit} more packages differ from the platform's project")
 
 
 def setup_poetry_project(python_project_path: Path, exclude: Iterable[str] = ()):
@@ -734,6 +733,18 @@ def build_arg_parser(options: ServerOptions) -> argparse.ArgumentParser:
                         dest="dev_mode",
                         default=False,
                         help="development mode with poetry environment to build volttron libraries from source/pypi")
+    parser.add_argument("--accept-env-changes",
+                        action="store_true",
+                        default=False,
+                        help="when packages were downgraded or installed from another source since the platform's "
+                        "poetry project was made, record the environment in the project and start (compatible "
+                        "upgrades and removals of packages nothing needs are recorded without this)")
+    parser.add_argument("--repair-missing",
+                        action="store_true",
+                        default=False,
+                        help="when packages in the platform's poetry project are not installed, install them again "
+                        "from the project (otherwise those nothing needs are dropped from it, and the start is "
+                        "refused if another package requires one)")
     parser.add_argument("--poetry-project-exclude",
                         metavar="NAMES",
                         action="append",
