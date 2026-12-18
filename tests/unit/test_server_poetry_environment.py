@@ -3,6 +3,7 @@
 vctl install, install-lib and remove ran ``poetry`` and ``pip`` from PATH, so an agent could be installed into
 another environment (a virtualenv poetry created in VOLTTRON_HOME) and the install then failed or half-succeeded.
 """
+import os
 import sys
 from importlib import metadata
 from pathlib import Path
@@ -43,6 +44,11 @@ def test_a_distribution_installed_after_start_up_is_found(tmp_path, monkeypatch)
     info = site / "volttron_late_agent-1.2.3.dist-info"          # what an install writes while the server runs
     info.mkdir()
     (info / "METADATA").write_text("Metadata-Version: 2.1\nName: volttron-late-agent\nVersion: 1.2.3\n")
+    # importlib.metadata keeps a directory's listing until its modification time changes, and the kernel's timestamps
+    # are coarse: written within the same tick as the first lookup, the new directory would not be seen (flaky on
+    # Python 3.10). A real install happens long after the server's first lookup, so only the test needs the bump.
+    stat = site.stat()
+    os.utime(site, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
     assert installed_distribution("volttron_late_agent") == ("1.2.3", str(site))
 
 
