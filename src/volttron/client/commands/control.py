@@ -2355,9 +2355,15 @@ def build_parser(volttron_home: str) -> argparse.ArgumentParser:
                 plugin_name = getattr(plugin_cls, '__name__', str(plugin_cls))
                 _log.warning(f"Failed to configure vctl plugin {plugin_name}: {e}")
 
-    except ModuleNotFoundError:
-        # No plugins installed - this is fine, vctl works with just core commands
-        _log.debug("No vctl plugins found (volttron.plugins.vctl namespace not present)")
+    except ModuleNotFoundError as e:
+        if e.name in ("volttron.plugins", "volttron.plugins.vctl"):
+            # No plugins installed - this is fine, vctl works with just core commands
+            _log.debug("No vctl plugins found (volttron.plugins.vctl namespace not present)")
+        else:
+            # A plugin package is installed but one of its own dependencies is not. Say so (logging is not yet
+            # configured here, so a warning reaches stderr) and carry on with the commands that loaded, as for any
+            # other plugin failure.
+            _log.warning(f"Error during vctl plugin discovery: missing module {e.name}: {e}")
     except Exception as e:
         _log.warning(f"Error during vctl plugin discovery: {e}")
 
