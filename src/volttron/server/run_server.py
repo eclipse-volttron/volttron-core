@@ -270,6 +270,7 @@ def configure_server_logging(opts):
     if opts.log_config:
         opts.log_config = cli.expandall(opts.log_config)
 
+    buffer = early_log_buffer()     # --log-config replaces every root handler, this one included; keep it to replay
     # Configure logging from the parsed options, config file included (volttron-core#362). __main__ only buffers the
     # records logged before this point; an embedding program that configured logging itself keeps its handlers.
     if not logging_configured():
@@ -294,11 +295,28 @@ def configure_server_logging(opts):
         error = configure_logging(opts.log_config)
 
         if error:
-            replay_early_logs()
+            replay_early_logs(buffer)
             _log.error("{}: {}".format(*error))
             sys.exit(1)
 
-    replay_early_logs()
+    replay_early_logs(buffer)
+
+
+def apply_security_modes(opts):
+    """Agent isolation mode (umask 007, agents as their own users) takes effect when the value is true; it is applied
+    configuration, so it is logged at INFO. A platform without authentication is a security state and is logged at
+    WARNING, so it shows at the default verbosity; ``--auth-disabled`` is saved in $VOLTTRON_HOME/config
+    (volttron-core#371)."""
+    if cli.as_bool(opts.agent_isolation_mode):
+        _log.info("VOLTTRON starting in agent isolation mode (secure mode): umask 007, agents run as their own users")
+        os.umask(0o007)
+        opts.agent_isolation_mode = "True"
+    else:
+        opts.agent_isolation_mode = "False"
+    if not opts.auth_enabled:
+        _log.warning("Authentication is DISABLED (--auth-disabled): any connection is accepted and every agent is "
+                     "trusted. The setting is saved in the VOLTTRON_HOME config and applies to later starts until "
+                     "it is changed there.")
 
 
 def start_volttron_process(options: ServerOptions):
@@ -322,12 +340,7 @@ def start_volttron_process(options: ServerOptions):
     if early_log_buffer() is not None:    # started without run_server (embedded or tests)
         configure_server_logging(opts)
 
-    if cli.as_bool(opts.agent_isolation_mode):
-        _log.info("VOLTTRON starting in secure mode")
-        os.umask(0o007)
-        opts.agent_isolation_mode = "True"
-    else:
-        opts.agent_isolation_mode = "False"
+    apply_security_modes(opts)
 
     logging.getLogger("watchdog.observers.inotify_buffer").setLevel(logging.INFO)
 

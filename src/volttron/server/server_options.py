@@ -281,7 +281,7 @@ class ServerOptions:
                     if field.name == 'service_config' or field.name == 'volttron_home':
                         field_value = Path(field_value)
                     elif field.name == 'address':
-                        field_value = field_value.split('\n')
+                        field_value = [self.unquote(v) for v in field_value.split('\n')]
                     kwargs[field.name] = field_value
                 except configparser.NoOptionError:
                     pass
@@ -307,7 +307,15 @@ class ServerOptions:
         return name.replace('-', '_')
 
     @staticmethod
+    def unquote(val):
+        """The value without one pair of surrounding quotes, as the command-line parser reads the config file."""
+        if isinstance(val, str) and len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+            return val[1:-1]
+        return val
+
+    @staticmethod
     def adjust_incoming_field_value(val):
+        val = ServerOptions.unquote(val)
         if val == 'None':
             return None
         elif val == 'False' or val == 'True':

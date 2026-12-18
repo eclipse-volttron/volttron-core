@@ -61,6 +61,26 @@ def test_config_file_values_are_used(home):
     assert list(dict.fromkeys(opts.address)) == ["tcp://127.0.0.1:1111"]
 
 
+@pytest.mark.parametrize("written, value", [('"my inst"', "my inst"), ("'my inst'", "my inst"), ("my inst", "my inst"),
+                                            ('"half', '"half')])
+def test_surrounding_quotes_are_removed_from_config_values(home, written, value):
+    # One matching pair only; the value is not split, so a value cannot add options.
+    assert parse(home, config=f"[volttron]\ninstance-name = {written}\n").instance_name == value
+
+
+def test_a_quoted_address_is_the_address(home):
+    opts = parse(home, config='[volttron]\naddress = "tcp://127.0.0.1:1111"\n')
+    assert list(dict.fromkeys(opts.address)) == ["tcp://127.0.0.1:1111"]
+
+
+@pytest.mark.parametrize("line", ["address =", "instance-name =", 'instance-name = ""'])
+def test_a_config_option_that_takes_a_value_needs_one(home, line, capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        parse(home, config=f"[volttron]\n{line}\n")
+    assert exc_info.value.code == 2
+    assert "expects a value" in capsys.readouterr().err
+
+
 def test_command_line_wins_for_single_values(home):
     assert parse(home, ["--instance-name", "cli"], config=CONFIG).instance_name == "cli"
 
@@ -184,3 +204,42 @@ def test_log_level_rejects_an_unknown_level(home, capsys):
     with pytest.raises(SystemExit) as exc_info:
         parse(home, ["--log-level", "volttron.test_server_args:NOPE"])
     assert exc_info.value.code == 2 and "NOPE" in capsys.readouterr().err
+
+
+# Agent isolation mode and authentication are applied when the platform starts.
+
+@pytest.fixture
+def restore_umask():
+    old = os.umask(0o022)
+    yield
+    os.umask(old)
+
+
+@pytest.mark.parametrize("value, mode, umask", [(True, "True", 0o007), ("True", "True", 0o007), (False, "False", 0o022),
+                                                ("False", "False", 0o022)])
+def test_agent_isolation_mode_is_applied_and_reported(value, mode, umask, restore_umask, caplog):
+    import types
+    from volttron.server.run_server import apply_security_modes
+    opts = types.SimpleNamespace(agent_isolation_mode=value, auth_enabled=True)
+    with caplog.at_level(logging.INFO, logger="volttron.server.run_server"):
+        apply_security_modes(opts)
+    assert opts.agent_isolation_mode == mode
+    assert os.umask(0o022) == umask
+    messages = [r for r in caplog.records if "isolation mode" in r.getMessage()]
+    assert bool(messages) == (mode == "True")
+    assert all(r.levelno == logging.INFO for r in messages)         # applied configuration, not a warning
+
+
+@pytest.mark.parametrize("auth_enabled", [True, False])
+def test_disabled_authentication_is_warned_about(auth_enabled, restore_umask, caplog):
+    import types
+    from volttron.server.run_server import apply_security_modes
+    opts = types.SimpleNamespace(agent_isolation_mode=False, auth_enabled=auth_enabled)
+    with caplog.at_level(logging.WARNING, logger="volttron.server.run_server"):
+        apply_security_modes(opts)
+    assert any("Authentication is DISABLED" in r.getMessage() for r in caplog.records) == (not auth_enabled)
+
+
+def test_auth_disabled_flag_disables_authentication(home):
+    assert getattr(parse(home), "auth_enabled", None) is None       # not given: the server options' value stands
+    assert parse(home, ["--auth-disabled"]).auth_enabled is False

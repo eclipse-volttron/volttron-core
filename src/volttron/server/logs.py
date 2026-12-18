@@ -194,9 +194,12 @@ def logging_configured() -> bool:
     return any(not isinstance(h, EarlyLogBuffer) for h in logging.getLogger().handlers)
 
 
-def replay_early_logs():
-    """Remove the early buffer and pass its records to the now configured handlers, as each logger's level allows."""
-    buffer = early_log_buffer()
+def replay_early_logs(buffer: Optional[EarlyLogBuffer] = None):
+    """Remove the early buffer and pass its records to the now configured handlers, as each logger's level allows.
+
+    ``buffer`` is the buffer to replay when the caller took it before something removed it from the root logger:
+    ``--log-config`` replaces every root handler, the buffer included."""
+    buffer = buffer or early_log_buffer()
     if buffer is None:
         return
     logging.getLogger().removeHandler(buffer)

@@ -3,6 +3,7 @@
 Before, a hand-written scan of sys.argv in volttron.server.__main__ recognised only ``-l PATH`` and ``-v``, and the
 argparse-based setup in run_server never ran because a handler already existed, so every other form was ignored.
 """
+import json
 import logging
 
 import pytest
@@ -22,19 +23,16 @@ def home(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def clean_logging(monkeypatch):
-    """Each test starts with an unconfigured root logger and gets the previous state back. pytest's own capture
-    handlers on the root logger do not count as configured logging."""
-    from volttron.server import run_server
-    monkeypatch.setattr(run_server, "logging_configured", lambda: any(
-        not isinstance(h, logs.EarlyLogBuffer) and "LogCapture" not in type(h).__name__
-        for h in logging.getLogger().handlers))
+def clean_logging():
+    """Each test gets the previous state of the root logger back. ``configure`` runs the real code on a root logger
+    that has only what the test installed: pytest's own capture handlers are set aside, because they would count as
+    configured logging."""
     root = logging.getLogger()
     saved = (root.handlers[:], root.level)
-    root.handlers[:] = []
     yield
     for handler in root.handlers:
-        handler.close()
+        if handler not in saved[0]:
+            handler.close()
     root.handlers[:] = saved[0]
     root.setLevel(saved[1])
 
@@ -45,6 +43,8 @@ def configure(home, args=(), config=None):
     cfg = home / "config"
     options = ServerOptions(config_file=cfg) if cfg.exists() else ServerOptions(volttron_home=home)
     opts = parse_server_args(list(args), options, home)
+    root = logging.getLogger()
+    root.handlers[:] = [h for h in root.handlers if isinstance(h, logs.EarlyLogBuffer)]
     configure_server_logging(opts)
     return logging.getLogger()
 
@@ -99,3 +99,29 @@ def test_log_config_excludes_verbosity_and_log(home, tmp_path):
         with pytest.raises(SystemExit) as exit:
             configure(home, args)
         assert exit.value.code == 2
+
+
+def test_records_logged_before_configuration_survive_log_config(home, tmp_path):
+    """--log-config replaces every root handler, the early buffer included; its records are still replayed, through
+    the handlers and levels that file sets."""
+    out = tmp_path / "from_file.log"
+    conf = tmp_path / "logging.json"
+    conf.write_text(json.dumps({
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {"plain": {"format": "%(levelname)s %(message)s"}},
+        "handlers": {"file": {"class": "logging.FileHandler", "level": "INFO", "formatter": "plain",
+                              "filename": str(out)}},
+        "root": {"level": "INFO", "handlers": ["file"]},
+    }))
+    logs.install_early_log_buffer()
+    early = logging.getLogger("volttron.test.early_conf")
+    early.debug("early debug")
+    early.info("early info")
+    early.warning("early warning")
+    configure(home, ["-L", str(conf)])
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    text = out.read_text()
+    assert "early info" in text and "early warning" in text and "early debug" not in text
+    assert logs.early_log_buffer() is None
