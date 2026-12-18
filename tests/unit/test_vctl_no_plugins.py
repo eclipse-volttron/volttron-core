@@ -10,6 +10,7 @@ wherever volttron-lib-auth was installed.)
 """
 import importlib
 import importlib.abc
+import logging
 import sys
 
 import pytest
@@ -67,3 +68,32 @@ def test_control_flow_handles_missing_vctl_namespace_gracefully(no_vctl_plugins,
     assert {"status", "install", "config", "start", "stop"} <= commands
     assert not {"auth", "authz"} & commands             # the hook hid them, even where volttron-lib-auth is installed
     assert parser.parse_args(["status"]).func.__name__ == "status_agents"
+
+
+def test_a_plugin_missing_its_own_dependency_is_reported_not_hidden(no_vctl_plugins, tmp_path, vctl_commands, caplog,
+                                                                    monkeypatch):
+    """When the namespace is there but importing it fails on another module, discovery warns (it reaches stderr
+    before logging is configured) and the core commands still parse; only an absent namespace is the quiet case."""
+    from volttron.client.commands.control import build_parser
+
+    class _BrokenPlugin(importlib.abc.MetaPathFinder):
+
+        def find_spec(self, name, path=None, target=None):
+            if name in ("volttron.plugins", PLUGIN_NAMESPACE):     # the namespace's own import fails on another module
+                raise ModuleNotFoundError("No module named 'missing_dependency'", name="missing_dependency")
+            return None
+
+    monkeypatch.setattr(sys, "meta_path", [_BrokenPlugin(), *sys.meta_path])
+    with caplog.at_level(logging.DEBUG, logger="volttron.client.commands.control"):
+        parser = build_parser(str(tmp_path))
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "missing_dependency" in warnings[0].getMessage()
+    assert {"status", "install", "config", "start", "stop"} <= vctl_commands(parser)
+
+
+def test_no_plugin_namespace_is_only_a_debug_message(no_vctl_plugins, tmp_path, caplog):
+    from volttron.client.commands.control import build_parser
+
+    with caplog.at_level(logging.DEBUG, logger="volttron.client.commands.control"):
+        build_parser(str(tmp_path))
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
