@@ -2133,9 +2133,10 @@ def get_keys(opts):
 class VctlArgumentParser(argparse.ArgumentParser):
     """vctl's parsers: abbreviations off, and errors print the message and then the full help (vctl's output since
     before the subclassed argparse was replaced, volttron-core#306). ``error`` is argparse's documented hook for
-    this; nothing else is overridden."""
+    this. ``namespace_defaults`` (given to the top-level parser only) are the values ``parse_args`` starts from, so
+    a caller of the parser alone gets them."""
 
-    # TODO(volttron-core#306): remove this class once Python 3.11 is no longer supported. From Python 3.12,
+    # TODO(volttron-core#410): remove this class once Python 3.11 is no longer supported. From Python 3.12,
     # exit_on_error=False makes parse_args raise argparse.ArgumentError for every error (on 3.10 and 3.11 it still
     # exits for unrecognized arguments and a missing required command). Then: create the parsers as plain
     # argparse.ArgumentParser(..., allow_abbrev=False, exit_on_error=False), pass the same two keywords to
@@ -2143,9 +2144,15 @@ class VctlArgumentParser(argparse.ArgumentParser):
     # and in main() catch argparse.ArgumentError around parse_args() to write "error: <message>", print the help
     # and exit with status 2, which keeps today's output.
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, namespace_defaults=None, **kwargs):
         kwargs.setdefault("allow_abbrev", False)
         super().__init__(*args, **kwargs)
+        self._namespace_defaults = namespace_defaults
+
+    def parse_known_args(self, args=None, namespace=None):
+        if namespace is None and self._namespace_defaults:
+            namespace = argparse.Namespace(**self._namespace_defaults)
+        return super().parse_known_args(args, namespace)
 
     def error(self, message):
         sys.stderr.write(f"error: {message}\n")
@@ -2155,13 +2162,8 @@ class VctlArgumentParser(argparse.ArgumentParser):
 
 # Global options appear on the top-level parser and on every command, so they can be given on either side of the
 # command. They carry no defaults (argument_default=SUPPRESS): a command's parser would otherwise write its defaults
-# over a value given before the command. The defaults come from the namespace parse_args() starts with.
+# over a value given before the command. The defaults come from the namespace the top-level parser starts with.
 GLOBAL_DEFAULTS = dict(address=None, timeout=120.0, debug=False)
-
-
-def parse_args(parser: argparse.ArgumentParser, args) -> argparse.Namespace:
-    """Parse vctl's arguments with the global options' defaults in place."""
-    return parser.parse_args(args, namespace=argparse.Namespace(**GLOBAL_DEFAULTS))
 
 
 def build_parser(volttron_home: str) -> argparse.ArgumentParser:
@@ -2219,6 +2221,7 @@ def build_parser(volttron_home: str) -> argparse.ArgumentParser:
     )
     filterable.set_defaults(by_name=False, by_tag=False, by_all_tagged=False, by_uuid=False)
     parser = VctlArgumentParser(
+        namespace_defaults=GLOBAL_DEFAULTS,
         prog=os.path.basename(sys.argv[0]),
         add_help=False,
         description="Manage and control VOLTTRON agents.",
@@ -2509,7 +2512,7 @@ def main():
                       f"to set up your VOLTTRON_HOME({volttron_home}) before running vctl commands\n")
         return 10
 
-    opts = parse_args(parser, args)
+    opts = parser.parse_args(args)
 
     logging.config.dictConfig(get_default_client_log_config(level=max(1, opts.verboseness)))
 
