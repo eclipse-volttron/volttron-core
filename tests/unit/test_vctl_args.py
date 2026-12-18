@@ -4,23 +4,13 @@ These record today's behaviour so the replacement of the subclassed argparse can
 """
 import pytest
 
-from volttron.client.commands.control import build_parser, parse_args
-
-
-class Vctl:
-    """vctl's parser, parsed the way vctl's main does (control.parse_args supplies the global defaults)."""
-
-    def __init__(self, parser):
-        self.parser = parser
-
-    def parse_args(self, args):
-        return parse_args(self.parser, args)
+from volttron.client.commands.control import build_parser
 
 
 @pytest.fixture
 def parser(tmp_path, monkeypatch):
     monkeypatch.setenv("VOLTTRON_HOME", str(tmp_path))
-    return Vctl(build_parser(str(tmp_path)))
+    return build_parser(str(tmp_path))
 
 
 def test_defaults(parser):
@@ -71,7 +61,7 @@ def test_errors_print_the_message_then_the_full_help(parser, capsys):
 
 
 def test_core_commands_are_registered(parser, vctl_commands):
-    commands = vctl_commands(parser.parser)
+    commands = vctl_commands(parser)
     assert {"status", "install", "start", "stop", "config", "rpc", "publish", "subscribe", "shutdown"} <= commands
 
 
@@ -82,3 +72,15 @@ def test_global_options_go_before_the_command(parser, capsys):
         parser.parse_args(["status", "-v"])
     assert exc_info.value.code == 2
     assert "unrecognized arguments: -v" in capsys.readouterr().err
+
+
+def test_the_parser_alone_supplies_the_global_defaults(parser):
+    """A caller of build_parser(...).parse_args() gets address, timeout and debug without any helper."""
+    opts = parser.parse_args(["status"])
+    assert (opts.address, opts.timeout, opts.debug) == (None, 120.0, False)
+
+
+def test_global_defaults_do_not_override_values_given_before_or_after_the_command(parser):
+    opts = parser.parse_args(["--timeout", "5", "--debug", "status"])
+    assert (opts.timeout, opts.debug) == (5.0, True)
+    assert parser.parse_args(["status", "--timeout", "7"]).timeout == 7.0
