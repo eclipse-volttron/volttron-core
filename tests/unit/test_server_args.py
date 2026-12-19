@@ -206,7 +206,7 @@ def test_log_level_rejects_an_unknown_level(home, capsys):
     assert exc_info.value.code == 2 and "NOPE" in capsys.readouterr().err
 
 
-# Agent isolation mode and authentication are applied when the platform starts.
+# Agent isolation mode is applied when the platform starts.
 
 @pytest.fixture
 def restore_umask():
@@ -219,27 +219,130 @@ def restore_umask():
                                                 ("False", "False", 0o022)])
 def test_agent_isolation_mode_is_applied_and_reported(value, mode, umask, restore_umask, caplog):
     import types
-    from volttron.server.run_server import apply_security_modes
-    opts = types.SimpleNamespace(agent_isolation_mode=value, auth_enabled=True)
+    from volttron.server.run_server import apply_agent_isolation_mode
+    opts = types.SimpleNamespace(agent_isolation_mode=value)
     with caplog.at_level(logging.INFO, logger="volttron.server.run_server"):
-        apply_security_modes(opts)
+        apply_agent_isolation_mode(opts)
     assert opts.agent_isolation_mode == mode
     assert os.umask(0o022) == umask
     messages = [r for r in caplog.records if "isolation mode" in r.getMessage()]
     assert bool(messages) == (mode == "True")
-    assert all(r.levelno == logging.INFO for r in messages)         # applied configuration, not a warning
+    assert all(r.levelno == logging.INFO and "umask 007" in r.getMessage() for r in messages)
+    assert not any("own users" in r.getMessage() for r in messages)       # it sets the umask, not agent users
 
 
-@pytest.mark.parametrize("auth_enabled", [True, False])
-def test_disabled_authentication_is_warned_about(auth_enabled, restore_umask, caplog):
+class _Stop(Exception):
+    pass
+
+
+def test_start_up_applies_agent_isolation_mode(tmp_path, monkeypatch, restore_umask):
+    """start_volttron_process applies the mode before anything else it does with the options; the run is stopped at
+    the next step the test controls."""
     import types
-    from volttron.server.run_server import apply_security_modes
-    opts = types.SimpleNamespace(agent_isolation_mode=False, auth_enabled=auth_enabled)
-    with caplog.at_level(logging.WARNING, logger="volttron.server.run_server"):
-        apply_security_modes(opts)
-    assert any("Authentication is DISABLED" in r.getMessage() for r in caplog.records) == (not auth_enabled)
+    from volttron.server import run_server
+    monkeypatch.chdir(tmp_path)
+
+    def stop(*args, **kwargs):
+        raise _Stop
+
+    monkeypatch.setattr(run_server.cli, "expandall", stop)
+    opts = types.SimpleNamespace(volttron_home=tmp_path, enable_federation=False, address=["tcp://127.0.0.1:1"],
+                                 agent_isolation_mode=True)
+    with pytest.raises(_Stop):
+        run_server.start_volttron_process(opts)
+    assert opts.agent_isolation_mode == "True"
+    assert os.umask(0o022) == 0o007
 
 
-def test_auth_disabled_flag_disables_authentication(home):
+# The server does not start without its authentication service (volttron-core#411), so asking for none is an error.
+
+@pytest.mark.parametrize("args", [["--auth-disabled"]])
+def test_auth_disabled_flag_is_refused(home, args, capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        parse(home, args)
+    assert exc_info.value.code == 2
+    assert "authentication cannot be disabled" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("line", ["auth-enabled = False", "auth-enabled = false", "auth-enabled = no"])
+def test_auth_enabled_false_in_a_config_file_is_refused(home, line, capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        parse(home, config=f"[volttron]\n{line}\n")
+    assert exc_info.value.code == 2
+    assert "authentication cannot be disabled" in capsys.readouterr().err
+
+
+def test_auth_enabled_is_accepted(home):
+    assert getattr(parse(home, ["--auth-enabled"]), "auth_enabled") is True
+    assert parse(home, config="[volttron]\nauth-enabled = True\n").auth_enabled is True
+    (home / "config").unlink()
     assert getattr(parse(home), "auth_enabled", None) is None       # not given: the server options' value stands
-    assert parse(home, ["--auth-disabled"]).auth_enabled is False
+
+
+# Config file details.
+
+def test_a_quoted_value_may_contain_comment_characters(home):
+    opts = parse(home, config='[volttron]\ninstance-name = "my #1 site"   # a comment\n')
+    assert opts.instance_name == "my #1 site"
+    assert parse(home, config="[volttron]\ninstance-name = plain   # a comment\n").instance_name == "plain"
+    assert parse(home, config="[volttron]\ninstance-name = 'a ; b'\n").instance_name == "a ; b"
+
+
+def test_quoted_addresses_on_repeated_lines_are_each_unquoted(home):
+    opts = parse(home, config='[volttron]\naddress = "tcp://127.0.0.1:1111"\naddress = \'tcp://127.0.0.1:2222\'\n')
+    assert list(dict.fromkeys(opts.address)) == ["tcp://127.0.0.1:1111", "tcp://127.0.0.1:2222"]
+
+
+def test_none_in_a_config_file_means_not_set_for_both_readers(home):
+    opts = parse(home, config="[volttron]\ninstance-name = None\n")
+    assert ServerOptions(config_file=home / "config").instance_name is None
+    assert opts.instance_name is None
+
+
+def test_config_option_in_a_config_file_is_refused(home, tmp_path, capsys):
+    other = tmp_path / "other.conf"
+    other.write_text("[volttron]\ninstance-name = included\n")
+    with pytest.raises(SystemExit) as exc_info:
+        parse(home, config=f"[volttron]\nconfig = {other}\n")
+    assert exc_info.value.code == 2
+    assert "option not allowed in a config file" in capsys.readouterr().err
+
+
+def test_dash_c_wins_over_the_home_config(home, tmp_path):
+    other = tmp_path / "other.conf"
+    other.write_text("[volttron]\ninstance-name = fromdashc\n")
+    assert parse(home, ["-c", str(other)], config=CONFIG).instance_name == "fromdashc"
+    assert parse(home, ["-c", str(other), "--instance-name", "cli"], config=CONFIG).instance_name == "cli"
+
+
+@pytest.mark.parametrize("make", ["missing", "directory"])
+def test_log_config_must_be_an_existing_file(home, tmp_path, make, capsys):
+    target = tmp_path / "logging.ini"
+    if make == "directory":
+        target.mkdir()
+    with pytest.raises(SystemExit) as exc_info:
+        parse(home, ["-L", str(target)])
+    assert exc_info.value.code == 2
+    assert "--log-config file not found" in capsys.readouterr().err
+
+
+def test_stored_options_read_back_unchanged(home):
+    """ServerOptions.store() quotes what a comment character would cut, so the next start reads the same values."""
+    options = ServerOptions(config_file=home / "config")
+    options.instance_name = "my #1 site"
+    options.address = ["tcp://127.0.0.1:1111"]
+    options.store()
+    assert "my #1 site" in (home / "config").read_text()
+    assert ServerOptions(config_file=home / "config").instance_name == "my #1 site"
+    assert parse(home).instance_name == "my #1 site"
+
+
+def test_the_message_bus_config_writer_quotes_the_instance_name_too(home, monkeypatch):
+    """store_message_bus_config rewrites the config at start with the instance name; it must read back unchanged."""
+    from volttron.utils import ClientContext
+    from volttron.utils.messagebus import store_message_bus_config
+    monkeypatch.setattr(ClientContext, "__volttron_home__", None)     # cached by whichever test ran first
+    (home / "config").write_text("[volttron]\naddress = tcp://127.0.0.1:1111\n")
+    store_message_bus_config("zmq", "my #1 site")
+    assert parse(home).instance_name == "my #1 site"
+    assert ServerOptions(config_file=home / "config").instance_name == "my #1 site"

@@ -90,11 +90,12 @@ _SETTING = re.compile(r"^(?P<key>[^=:\s]+)\s*(?:[=:]\s*(?P<value>.*?))?\s*$")
 
 def read_config(path: str | Path) -> Iterator[ConfigSetting]:
     """The settings of an INI-style config file in order: one ``key = value`` (or ``key: value``, or a bare ``key``)
-    per line (a value may be wrapped in one pair of quotes, which are removed); ``#`` and ``;`` start comments at the start of a line or after whitespace; a key may repeat (``address``).
+    per line (a value may be wrapped in one pair of quotes, which are removed); ``#`` and ``;`` start comments at the
+    start of a line or after whitespace; a key may repeat (``address``).
     Raises ``ValueError`` with the line number for a line that is neither."""
     section = None
     for lineno, raw in enumerate(Path(path).read_text().splitlines(), start=1):
-        line = re.split(r"(?:^|\s)[#;]", raw, maxsplit=1)[0].strip()
+        line = _without_comment(raw).strip()
         if not line:
             continue
         match = _SECTION.match(line)
@@ -105,9 +106,34 @@ def read_config(path: str | Path) -> Iterator[ConfigSetting]:
         if not match:
             raise ValueError(f"{path} (line {lineno}): cannot parse {raw.strip()!r}")
         value = match.group("value")
-        if value is not None and len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]         # one pair of surrounding quotes; the value is never split or otherwise parsed
+        if value is not None:
+            # Quotes come before comments: ``name = "my #1 site"`` is the value ``my #1 site``.
+            value = _quoted_or_plain(re.match(r"[^=:\s]+\s*[=:]\s*(.*)$", raw.strip()).group(1), value)
         yield ConfigSetting(section, match.group("key"), value, lineno)
+
+
+def quote_config_value(value: str) -> str:
+    """The value as to write it in a config file so that ``read_config`` reads it back unchanged: wrapped in quotes when
+    it holds a comment character after whitespace or is itself wrapped in quotes."""
+    wrapped = len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'"
+    if wrapped or re.search(r"(?:^|\s)[#;]", value):
+        return f"'{value}'" if '"' in value else f'"{value}"'
+    return value
+
+
+def _without_comment(text: str) -> str:
+    return re.split(r"(?:^|\s)[#;]", text, maxsplit=1)[0]
+
+
+def _quoted_or_plain(rest: str, plain: str) -> str:
+    """The value from the text after ``=``: what is inside one pair of quotes that wraps the value (only a comment may
+    follow the closing quote), otherwise ``plain``, the text with any comment cut. The value is never split."""
+    rest = rest.strip()
+    if len(rest) >= 2 and rest[0] in "\"'":
+        end = rest.find(rest[0], 1)
+        if end > 0 and (not rest[end + 1:].strip() or re.match(r"\s+[#;]", rest[end + 1:])):
+            return rest[1:end]
+    return plain
 
 
 def _takes_no_value(action: argparse.Action) -> bool:
@@ -168,6 +194,8 @@ def config_args(parser: argparse.ArgumentParser, path: str | Path, *, sections: 
         else:
             if not setting.value:       # a bare key, or ``key =`` with nothing after it
                 fail(setting, "option expects a value")
+                continue
+            if setting.value == "None":     # as ServerOptions reads the file: the option is not set
                 continue
             args += [option, setting.value]
     return args

@@ -37,14 +37,15 @@ def clean_logging():
     root.setLevel(saved[1])
 
 
-def configure(home, args=(), config=None):
+def configure(home, args=(), config=None, keep_handlers=False):
     if config is not None:
         (home / "config").write_text(config)
     cfg = home / "config"
     options = ServerOptions(config_file=cfg) if cfg.exists() else ServerOptions(volttron_home=home)
     opts = parse_server_args(list(args), options, home)
     root = logging.getLogger()
-    root.handlers[:] = [h for h in root.handlers if isinstance(h, logs.EarlyLogBuffer)]
+    if not keep_handlers:       # pytest's own capture handlers would count as configured logging
+        root.handlers[:] = [h for h in root.handlers if isinstance(h, logs.EarlyLogBuffer)]
     configure_server_logging(opts)
     return logging.getLogger()
 
@@ -124,4 +125,27 @@ def test_records_logged_before_configuration_survive_log_config(home, tmp_path):
         handler.flush()
     text = out.read_text()
     assert "early info" in text and "early warning" in text and "early debug" not in text
+    assert logs.early_log_buffer() is None
+
+
+def test_logging_configured_by_an_embedding_program_is_kept(home):
+    """A program that runs the server and has configured logging itself keeps its handlers: none is added."""
+    root = logging.getLogger()
+    root.handlers[:] = [h for h in root.handlers if isinstance(h, logs.EarlyLogBuffer)]
+    mine = logging.NullHandler()
+    root.addHandler(mine)
+    configure(home, ["-v"], keep_handlers=True)
+    assert [h for h in root.handlers if not isinstance(h, logs.EarlyLogBuffer)] == [mine]
+
+
+def test_a_bad_log_config_replays_the_start_up_records_once_and_exits(home, tmp_path, capsys):
+    conf = tmp_path / "logging.json"
+    conf.write_text(json.dumps({"version": 2}))          # dictConfig refuses it
+    logs.install_early_log_buffer()
+    logging.getLogger("volttron.test.early_bad").warning("early record")
+    with pytest.raises(SystemExit) as exc_info:
+        configure(home, ["-L", str(conf)])
+    assert exc_info.value.code == 1
+    err = capsys.readouterr().err
+    assert err.count("early record") == 1
     assert logs.early_log_buffer() is None

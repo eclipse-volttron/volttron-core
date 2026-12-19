@@ -138,9 +138,14 @@ def parse_server_args(args: list[str], server_options: ServerOptions, volttron_h
         if opts.log:
             parser.error("cannot specify both --log and --log-config; set the log file in the logging config file")
         path = Path(cli.expandall(opts.log_config))
-        if not path.exists():
+        if not path.is_file():
             parser.error(f"--log-config file not found: {path}")
         opts.log_config = path.absolute().as_posix()
+    # The server does not start without its authentication service (volttron-core#411); say so here, naming the
+    # option, instead of failing later inside the start-up. ``server_options`` holds what the home config file says.
+    if getattr(opts, "auth_enabled", server_options.auth_enabled) is False:
+        parser.error("authentication cannot be disabled (--auth-disabled, or auth-enabled = False in a config file): "
+                     "the server does not start without its authentication service (volttron-core#411)")
     # A mode of operation given as a value (True/False) on the command line or in the config file, or the parser's
     # boolean default (volttron-core#373).
     try:
@@ -302,21 +307,16 @@ def configure_server_logging(opts):
     replay_early_logs(buffer)
 
 
-def apply_security_modes(opts):
-    """Agent isolation mode (umask 007, agents as their own users) takes effect when the value is true; it is applied
-    configuration, so it is logged at INFO. A platform without authentication is a security state and is logged at
-    WARNING, so it shows at the default verbosity; ``--auth-disabled`` is saved in $VOLTTRON_HOME/config
-    (volttron-core#371)."""
+def apply_agent_isolation_mode(opts):
+    """Agent isolation mode sets the server's umask to 007 (files it creates are not readable by others). It is applied
+    configuration, so it is logged at INFO. It does not run agents as separate users: that is the ``secure-agent-users``
+    setting (``ClientContext.is_secure_mode``). The value goes to the environment as ``AGENT_ISOLATION_MODE``."""
     if cli.as_bool(opts.agent_isolation_mode):
-        _log.info("VOLTTRON starting in agent isolation mode (secure mode): umask 007, agents run as their own users")
+        _log.info("VOLTTRON starting in agent isolation mode: umask 007")
         os.umask(0o007)
         opts.agent_isolation_mode = "True"
     else:
         opts.agent_isolation_mode = "False"
-    if not opts.auth_enabled:
-        _log.warning("Authentication is DISABLED (--auth-disabled): any connection is accepted and every agent is "
-                     "trusted. The setting is saved in the VOLTTRON_HOME config and applies to later starts until "
-                     "it is changed there.")
 
 
 def start_volttron_process(options: ServerOptions):
@@ -340,7 +340,7 @@ def start_volttron_process(options: ServerOptions):
     if early_log_buffer() is not None:    # started without run_server (embedded or tests)
         configure_server_logging(opts)
 
-    apply_security_modes(opts)
+    apply_agent_isolation_mode(opts)
 
     logging.getLogger("watchdog.observers.inotify_buffer").setLevel(logging.INFO)
 

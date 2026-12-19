@@ -8,6 +8,8 @@ from configparser import ConfigParser
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+from volttron.utils.cli import quote_config_value
+
 _log = logging.getLogger(__name__)
 
 class MultiOrderedDict(OrderedDict):
@@ -224,13 +226,14 @@ class ServerOptions:
                         found = set()
                         for v in getattr(self, field.name):
                             if v not in found:
-                                parser.set("volttron", "address", value=v)
+                                parser.set("volttron", "address", value=quote_config_value(v))
                                 found.add(v)
                         # for v in getattr(self, field.name):
                         #     parser.set("volttron", "address", v)
                     else:
                         if getattr(self, field.name) is not None:
-                            parser.set("volttron", field.name.replace('_', '-'), str(getattr(self, field.name)))
+                            value = quote_config_value(str(getattr(self, field.name)))
+                            parser.set("volttron", field.name.replace('_', '-'), value)
                 elif field.name == 'services':
                     services = getattr(self, field.name)
                     for section, section_fields in services.items():
@@ -266,7 +269,8 @@ class ServerOptions:
             file = Path(file)
 
         if file.exists():
-            parser = ConfigParser(strict=False)
+            # The same dict type store() writes with, so a repeated key (address) is read back as all of its lines.
+            parser = ConfigParser(dict_type=MultiOrderedDict, strict=False)
             parser.read(file)
 
             kwargs = {}
