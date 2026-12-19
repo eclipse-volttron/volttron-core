@@ -55,7 +55,7 @@ from volttron.client.known_identities import (AUTH, CONFIGURATION_STORE, PLATFOR
 from volttron.client.vip.agent.errors import Unreachable, VIPError
 from volttron.client.vip.agent.subsystems.query import Query
 from volttron.utils import ClientContext as cc
-from volttron.utils import argparser as config
+from volttron.utils import cli
 from volttron.utils import jsonapi
 from volttron.utils.commands import (is_volttron_running, wait_for_volttron_shutdown)
 from volttron.utils.jsonrpc import MethodNotFound, RemoteError
@@ -2130,9 +2130,45 @@ def get_keys(opts):
 #     certs.export_pkcs12(fq_identity, opts.outfile)
 
 
+class VctlArgumentParser(argparse.ArgumentParser):
+    """vctl's parsers: abbreviations off, and errors print the message and then the full help (vctl's output since
+    before the subclassed argparse was replaced, volttron-core#306). ``error`` is argparse's documented hook for
+    this. ``namespace_defaults`` (given to the top-level parser only) are the values ``parse_args`` starts from, so
+    a caller of the parser alone gets them."""
+
+    # TODO(volttron-core#410): remove this class once Python 3.11 is no longer supported. From Python 3.12,
+    # exit_on_error=False makes parse_args raise argparse.ArgumentError for every error (on 3.10 and 3.11 it still
+    # exits for unrecognized arguments and a missing required command). Then: create the parsers as plain
+    # argparse.ArgumentParser(..., allow_abbrev=False, exit_on_error=False), pass the same two keywords to
+    # add_subparsers(parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False, exit_on_error=False)),
+    # and in main() catch argparse.ArgumentError around parse_args() to write "error: <message>", print the help
+    # and exit with status 2, which keeps today's output.
+
+    def __init__(self, *args, namespace_defaults=None, **kwargs):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+        self._namespace_defaults = namespace_defaults
+
+    def parse_known_args(self, args=None, namespace=None):
+        if namespace is None and self._namespace_defaults:
+            namespace = argparse.Namespace(**self._namespace_defaults)
+        return super().parse_known_args(args, namespace)
+
+    def error(self, message):
+        sys.stderr.write(f"error: {message}\n")
+        self.print_help()
+        sys.exit(2)
+
+
+# Global options appear on the top-level parser and on every command, so they can be given on either side of the
+# command. They carry no defaults (argument_default=SUPPRESS): a command's parser would otherwise write its defaults
+# over a value given before the command. The defaults come from the namespace the top-level parser starts with.
+GLOBAL_DEFAULTS = dict(address=None, timeout=120.0, debug=False)
+
+
 def build_parser(volttron_home: str) -> argparse.ArgumentParser:
     """vctl's argument parser: the global options, the core commands and every discovered vctl plugin's commands."""
-    global_args = config.ArgumentParser(description="global options", add_help=False)
+    global_args = VctlArgumentParser(description="global options", add_help=False, argument_default=argparse.SUPPRESS)
 
     # Connection options
     connection_group = global_args.add_argument_group('Connection Options')
@@ -2146,8 +2182,7 @@ def build_parser(volttron_home: str) -> argparse.ArgumentParser:
         "--timeout",
         type=float,
         metavar="SECS",
-        timeout=120.0,
-        help="timeout in seconds for remote calls (default: %(default)g)",
+        help=f"timeout in seconds for remote calls (default: {GLOBAL_DEFAULTS['timeout']:g})",
     )
 
     # Debug options
@@ -2158,7 +2193,7 @@ def build_parser(volttron_home: str) -> argparse.ArgumentParser:
         help="show tracebacks for errors rather than a brief message",
     )
 
-    filterable = config.ArgumentParser(add_help=False)
+    filterable = VctlArgumentParser(add_help=False)
 
     # Filter/Search options
     filter_group = filterable.add_argument_group('Filter Options')
@@ -2185,7 +2220,8 @@ def build_parser(volttron_home: str) -> argparse.ArgumentParser:
         help="filter/search by UUID (default). value passed should be quoted if it contains a regular expression",
     )
     filterable.set_defaults(by_name=False, by_tag=False, by_all_tagged=False, by_uuid=False)
-    parser = config.ArgumentParser(
+    parser = VctlArgumentParser(
+        namespace_defaults=GLOBAL_DEFAULTS,
         prog=os.path.basename(sys.argv[0]),
         add_help=False,
         description="Manage and control VOLTTRON agents.",
@@ -2221,7 +2257,7 @@ def build_parser(volttron_home: str) -> argparse.ArgumentParser:
     logging_group.add_argument(
         "-q",
         "--quiet",
-        action="add_const",
+        action=cli.AddConstAction,
         const=10,
         dest="verboseness",
         help="decrease logger verboseness; may be used multiple times",
@@ -2229,7 +2265,7 @@ def build_parser(volttron_home: str) -> argparse.ArgumentParser:
     logging_group.add_argument(
         "-v",
         "--verbose",
-        action="add_const",
+        action=cli.AddConstAction,
         const=-10,
         dest="verboseness",
         help="increase logger verboseness; may be used multiple times",
@@ -2245,13 +2281,15 @@ def build_parser(volttron_home: str) -> argparse.ArgumentParser:
     # Hidden options
     parser.add_argument("--show-config", action="store_true", help=argparse.SUPPRESS)
 
-    parser.add_help_argument()
+    parser.add_argument("-h", "--help", action="help", default=argparse.SUPPRESS,
+                        help="show this help message and exit")
     parser.set_defaults(
         log_config=None,
         volttron_home=volttron_home,
     )
 
-    top_level_subparsers = parser.add_subparsers(title="commands", metavar="", dest="command")
+    top_level_subparsers = parser.add_subparsers(title="commands", metavar="", dest="command",
+                                                 parser_class=VctlArgumentParser)
 
     def add_parser(*args, **kwargs) -> argparse.ArgumentParser:
         """Generic method for adding parents and subparsers to the argument parser.
@@ -2317,9 +2355,15 @@ def build_parser(volttron_home: str) -> argparse.ArgumentParser:
                 plugin_name = getattr(plugin_cls, '__name__', str(plugin_cls))
                 _log.warning(f"Failed to configure vctl plugin {plugin_name}: {e}")
 
-    except ModuleNotFoundError:
-        # No plugins installed - this is fine, vctl works with just core commands
-        _log.debug("No vctl plugins found (volttron.plugins.vctl namespace not present)")
+    except ModuleNotFoundError as e:
+        if e.name in ("volttron.plugins", "volttron.plugins.vctl"):
+            # No plugins installed - this is fine, vctl works with just core commands
+            _log.debug("No vctl plugins found (volttron.plugins.vctl namespace not present)")
+        else:
+            # A plugin package is installed but one of its own dependencies is not. Say so (logging is not yet
+            # configured here, so a warning reaches stderr) and carry on with the commands that loaded, as for any
+            # other plugin failure.
+            _log.warning(f"Error during vctl plugin discovery: missing module {e.name}: {e}")
     except Exception as e:
         _log.warning(f"Error during vctl plugin discovery: {e}")
 
@@ -2479,10 +2523,10 @@ def main():
     logging.config.dictConfig(get_default_client_log_config(level=max(1, opts.verboseness)))
 
     if opts.log:
-        opts.log = config.expandall(opts.log)
+        opts.log = cli.expandall(opts.log)
     if opts.log_config:
-        opts.log_config = config.expandall(opts.log_config)
-    #opts.vip_address = config.expandall(opts.vip_address)
+        opts.log_config = cli.expandall(opts.log_config)
+    #opts.vip_address = cli.expandall(opts.vip_address)
     if getattr(opts, "show_config", False):
         for name, value in sorted(vars(opts).items()):
             print(name, repr(value))

@@ -72,3 +72,15 @@ def test_global_options_go_before_the_command(parser, capsys):
         parser.parse_args(["status", "-v"])
     assert exc_info.value.code == 2
     assert "unrecognized arguments: -v" in capsys.readouterr().err
+
+
+def test_the_parser_alone_supplies_the_global_defaults(parser):
+    """A caller of build_parser(...).parse_args() gets address, timeout and debug without any helper."""
+    opts = parser.parse_args(["status"])
+    assert (opts.address, opts.timeout, opts.debug) == (None, 120.0, False)
+
+
+def test_global_defaults_do_not_override_values_given_before_or_after_the_command(parser):
+    opts = parser.parse_args(["--timeout", "5", "--debug", "status"])
+    assert (opts.timeout, opts.debug) == (5.0, True)
+    assert parser.parse_args(["status", "--timeout", "7"]).timeout == 7.0
