@@ -27,6 +27,7 @@ import os
 from configparser import ConfigParser
 
 from volttron.utils import ClientContext as cc
+from volttron.utils.cli import quote_config_value
 
 _log = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ def store_message_bus_config(message_bus, instance_name):
         config = ConfigParser()
         config.read(config_path)
         config.set("volttron", "messagebus", message_bus)
-        config.set("volttron", "instance-name", instance_name)
+        config.set("volttron", "instance-name", quote_config_value(instance_name))
         with open(config_path, "w") as configfile:
             config.write(configfile)
     else:
@@ -58,7 +59,7 @@ def store_message_bus_config(message_bus, instance_name):
         config = ConfigParser()
         config.add_section("volttron")
         config.set("volttron", "messagebus", message_bus)
-        config.set("volttron", "instance-name", instance_name)
+        config.set("volttron", "instance-name", quote_config_value(instance_name))
 
         with open(config_path, "w") as configfile:
             config.write(configfile)
