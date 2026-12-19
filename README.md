@@ -85,7 +85,7 @@ Note: you can also run ```pip install volttron-zmq``` or install the three packa
 
     | :warning: WARNING          |
     |:---------------------------|
-    | You could use pip to install libraries, but pip will not check dependent library versions for compatibility and would simply overwrite packages in the current environment. <br /> <br /> For example, if you are running volttron-core version 2.0.0 and volttron-lib-bacnet-driver has dependency on volttron-core version 1.0.0, ```pip install volttron-lib-bacnet-driver``` would overwrite volttron-core version 2.0.0 with version 1.0.0. However ```vctl install-lib volttron-lib-bacnet-driver``` will fail because of a version incompatibility error. |
+    | You could use pip to install libraries, but pip will not check dependent library versions for compatibility and would simply overwrite packages in the current environment. <br /> <br /> For example, if you are running volttron-core version 2.0.0 and volttron-lib-bacnet-driver has dependency on volttron-core version 1.0.0, ```pip install volttron-lib-bacnet-driver``` would overwrite volttron-core version 2.0.0 with version 1.0.0. However ```vctl install-lib volttron-lib-bacnet-driver``` will fail because of a version incompatibility error. <br /> <br /> Changes made with pip after the platform's first start are also undone: every ```vctl install```, ```install-lib``` and ```remove``` brings the environment back to the platform's project, so a package upgraded with pip is changed back to the project's version. The platform logs a warning at start-up for each package that differs. Change platform packages with ```vctl install-lib``` and ```vctl remove-lib```. |
     
 
 
