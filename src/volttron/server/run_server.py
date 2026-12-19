@@ -861,8 +861,9 @@ def build_arg_parser(options: ServerOptions) -> argparse.ArgumentParser:
     agents.add_argument(
         "--agent-isolation-mode",
         default=False,
-        help="Require that agents run with their own users (this requires "
-        "running scripts/secure_user_permissions.sh as sudo)",
+        help="Set the server's umask to 007 so files it creates are not "
+        "accessible to other users. This does not create separate agent users; "
+        "use the secure-agent-users config option for that",
     )
 
     agents.add_argument("--server-messagebus-id", default="vip.server", help="A connection from the server")
