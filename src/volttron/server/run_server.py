@@ -218,7 +218,7 @@ def setup_poetry_project(python_project_path: Path, exclude: Iterable[str] = ())
                        stdin=subprocess.DEVNULL, capture_output=True, text=True, env=poetry_environment())
     if p.returncode == 0:
         for name in local_archive_installs(distributions, exclude):
-            _log.warning(f"{name} was installed from a local file, so the platform's project records it by version. "
+            _log.warning(f"{name} was installed from a local file, so this VOLTTRON instance records it by version. "
                          f"If the package index does not have that version, install it with vctl install-lib "
                          f"<wheel> (which keeps a copy in $VOLTTRON_HOME/wheelhouse), or leave it out with "
                          f"poetry-project-exclude.")
@@ -736,15 +736,19 @@ def build_arg_parser(options: ServerOptions) -> argparse.ArgumentParser:
     parser.add_argument("--accept-env-changes",
                         action="store_true",
                         default=False,
-                        help="when packages were downgraded or installed from another source since the platform's "
-                        "poetry project was made, record the environment in the project and start (compatible "
-                        "upgrades and removals of packages nothing needs are recorded without this)")
+                        help="when packages in the current Python environment were downgraded, installed from "
+                        "another source or moved to another git commit since this VOLTTRON instance recorded them, "
+                        "keep the environment, record it for the instance and start (compatible upgrades and "
+                        "removals of packages nothing needs are recorded without this). The opposite direction of "
+                        "--repair-missing; both may be given")
     parser.add_argument("--repair-missing",
                         action="store_true",
                         default=False,
-                        help="when packages in the platform's poetry project are not installed, install them again "
-                        "from the project (otherwise those nothing needs are dropped from it, and the start is "
-                        "refused if another package requires one)")
+                        help="when packages this VOLTTRON instance records are not installed in the current Python "
+                        "environment, install them again as recorded, including those nothing requires (without "
+                        "this, those nothing requires are dropped from the record, and the start is refused if "
+                        "another package requires one). The opposite direction of --accept-env-changes; both may "
+                        "be given")
     parser.add_argument("--poetry-project-exclude",
                         metavar="NAMES",
                         action="append",

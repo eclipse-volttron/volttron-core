@@ -308,7 +308,7 @@ def test_a_newer_version_is_an_upgrade_and_an_older_one_a_downgrade(tmp_path):
     found = drift(tmp_path, *base_with(FakeDistribution("six", "1.17.0"), FakeDistribution("PyYAML", "6.0.1")))
     assert found["six"].kind == "upgrade" and found["six"].add == ("six==1.17.0", )
     assert found["PyYAML"].kind == "downgrade" and found["PyYAML"].describe() == (
-        "PyYAML is 6.0.1 in the environment and 6.0.2 in the platform's project")
+        "PyYAML is 6.0.1 in the current Python environment and 6.0.2 for this VOLTTRON instance")
 
 
 def test_a_version_that_cannot_be_ordered_is_a_change(tmp_path):
@@ -320,7 +320,8 @@ def test_a_version_that_cannot_be_ordered_is_a_change(tmp_path):
 def test_a_locked_package_that_is_not_installed_is_missing(tmp_path):
     found = drift(tmp_path, *[d for d in BASE if d.metadata["Name"] != "gone"])
     assert list(found) == ["gone"] and found["gone"].kind == "missing"
-    assert found["gone"].describe() == "gone 2.0 is in the platform's project but not installed"
+    assert found["gone"].describe() == ("gone 2.0 is recorded for this VOLTTRON instance but not installed in the "
+                                        "current Python environment")
 
 
 def test_a_checkouts_version_and_packages_for_other_platforms_are_not_compared(tmp_path):
@@ -334,14 +335,14 @@ def test_an_editable_install_the_project_records_from_the_index_is_a_source_chan
     lock = '[[package]]\nname = "volttron-core"\nversion = "2.0.0rc40"\n'
     found = drift(tmp_path, editable("volttron-core", "/src/core", "2.0.0rc40"), lock=lock)["volttron-core"]
     assert found.kind == "source" and found.editable and found.add == ("/src/core", )
-    assert found.describe() == ("volttron-core is installed from directory /src/core but the platform's project "
-                                "records it from the package index")
+    assert found.describe() == ("volttron-core is installed in the current Python environment from directory "
+                                "/src/core, but this VOLTTRON instance records it from the package index")
 
 
 def test_a_checkout_at_another_path_or_an_index_install_of_a_locked_checkout_is_a_source_change(tmp_path):
     lock = '[[package]]\nname = "volttron-core"\nversion = "2.0.0rc40"\nsource = { type = "directory", url = "/src/core" }\n'
     moved = drift(tmp_path, editable("volttron-core", "/elsewhere/core", "2.0.0rc40"), lock=lock)["volttron-core"]
-    assert "installed from directory /elsewhere/core" in moved.describe()
+    assert "environment from directory /elsewhere/core" in moved.describe()
     assert "records it from directory /src/core" in moved.describe()
     from_index = drift(tmp_path, FakeDistribution("volttron-core", "2.0.0rc40"), lock=lock)["volttron-core"]
     assert from_index.kind == "source" and from_index.add == ("volttron-core==2.0.0rc40", )
@@ -372,7 +373,35 @@ def test_a_locked_wheel_file_is_compared_by_path_and_version(tmp_path):
                                                 "archive_info": {}})
     assert drift(tmp_path, wheel, lock=lock) == {}
     message = drift(tmp_path, FakeDistribution("my-lib", "1.0"), lock=lock)["my-lib"].describe()
-    assert "installed from the package index" in message and "file /home/wheelhouse" in message
+    assert "environment from the package index" in message and "file /home/wheelhouse" in message
+
+
+GIT_LOCK = ('[[package]]\nname = "dnp3py"\nversion = "0.3.0"\n[package.source]\ntype = "git"\n'
+            'url = "https://github.com/example/dnp3py.git"\nreference = "main"\n'
+            'resolved_reference = "0123456789abcdef0123456789abcdef01234567"\n')
+
+
+def test_a_git_package_at_another_commit_of_the_same_repository_is_a_revision_change(tmp_path):
+    # The next poetry operation would check out the locked commit again, so this is not left alone.
+    moved = git("dnp3py", "https://github.com/example/dnp3py.git", "fedcba9876543210fedcba9876543210fedcba98", "0.3.0")
+    found = drift(tmp_path, moved, lock=GIT_LOCK)["dnp3py"]
+    assert found.kind == "revision"
+    assert found.add == ("git+https://github.com/example/dnp3py.git@fedcba9876543210fedcba9876543210fedcba98", )
+    assert found.describe() == ("dnp3py is at commit fedcba987654 in the current Python environment and "
+                                "0123456789ab for this VOLTTRON instance (https://github.com/example/dnp3py.git)")
+    assert found.installed() == "commit fedcba987654"
+
+
+def test_a_git_package_at_the_locked_commit_is_not_a_change_even_abbreviated(tmp_path):
+    for commit in ("0123456789abcdef0123456789abcdef01234567", "0123456789AB"):
+        same = git("dnp3py", "https://github.com/example/dnp3py.git", commit, "0.3.0")
+        assert drift(tmp_path, same, lock=GIT_LOCK) == {}
+
+
+def test_a_git_package_without_a_recorded_commit_is_not_compared(tmp_path):
+    lock = GIT_LOCK.replace('resolved_reference = "0123456789abcdef0123456789abcdef01234567"\n', "")
+    other = git("dnp3py", "https://github.com/example/dnp3py.git", "fedcba98", "0.3.0")
+    assert drift(tmp_path, other, lock=lock) == {}
 
 
 def test_versions_are_compared_normalized(tmp_path):
@@ -444,13 +473,17 @@ def D(name, kind, **kw):
 
 
 def test_the_tiers():
-    drifts = [D("up", "upgrade"), D("down", "downgrade"), D("src", "source"), D("odd", "changed"),
+    drifts = [D("up", "upgrade"), D("down", "downgrade"), D("src", "source", installed_source=("directory", "/s")),
+              D("odd", "changed"), D("rev", "revision", installed_revision="abcdef0123456789"),
               D("free", "missing"), D("needed", "missing")]
     plan = plan_changes(drifts, {"needed": ["boss"]})
     assert [d.name for d in plan.adopt] == ["up"] and [d.name for d in plan.drop] == ["free"] and not plan.repair
     assert [(d.name, why) for d, why in plan.blocked] == [
-        ("down", "needs --accept-env-changes"), ("src", "needs --accept-env-changes"),
-        ("odd", "needs --accept-env-changes"), ("needed", "required by boss; start with --repair-missing to install it again")]
+        ("down", "--accept-env-changes keeps 2.0 and records it"),
+        ("src", "--accept-env-changes keeps the install from directory /s and records it"),
+        ("odd", "--accept-env-changes keeps 2.0 and records it"),
+        ("rev", "--accept-env-changes keeps commit abcdef012345 and records it"),
+        ("needed", "required by boss; --repair-missing installs 1.0 again")]
 
 
 def test_accepting_changes_does_not_install_anything_and_repairing_does_not_accept_anything():
@@ -501,17 +534,50 @@ def test_an_upgrade_is_recorded_with_one_poetry_add_and_the_old_files_are_kept(p
     assert project.calls == [["add", "--lock", "six==1.17.0", "--no-interaction"]]
     assert (project.path / "poetry.lock.bak").read_text() == LOCK and "six = " in (project.path / "pyproject.toml.bak").read_text()
     assert [r.getMessage() for r in caplog.records] == [
-        "Recording a change to the environment in the platform's project: six is 1.17.0 in the environment and "
-        "1.16.0 in the platform's project"]
+        "Recording a change to the environment for this VOLTTRON instance: six is 1.17.0 in the current Python "
+        "environment and 1.16.0 for this VOLTTRON instance"]
 
 
 def test_a_downgrade_is_refused_with_the_changes_and_how_to_go_on(project):
     with pytest.raises(EnvironmentChangesRefused) as refused:
         reconcile_environment(project.path, distributions=base_with(FakeDistribution("six", "1.15.0")))
     text = str(refused.value)
-    assert "downgrade six is 1.15.0 in the environment and 1.16.0 in the platform's project (needs --accept-env-changes)" in text
+    assert ("downgrade six is 1.15.0 in the current Python environment and 1.16.0 for this VOLTTRON instance "
+            "(--accept-env-changes keeps 1.15.0 and records it)") in text
     assert "start with --accept-env-changes" in text and "--repair-missing" not in text and "vctl install-lib" in text
+    assert "platform's project" not in text and "Also done" not in text
     assert project.calls == [] and not (project.path / "poetry.lock.bak").exists()      # nothing touched
+
+
+def test_a_refusal_also_lists_what_would_be_recorded_or_dropped_anyway(project):
+    (project.path / "poetry.lock").write_text(LOCK + '\n[[package]]\nname = "free"\nversion = "3"\n')
+    (project.path / "pyproject.toml").write_text((project.path / "pyproject.toml").read_text() + 'free = "3"\n')
+    with pytest.raises(EnvironmentChangesRefused) as refused:
+        reconcile_environment(project.path, distributions=base_with(FakeDistribution("six", "1.17.0"),
+                                                                    FakeDistribution("PyYAML", "6.0.1")))
+    needs, anyway = str(refused.value).split("Needs a decision:")[1].split("Also done when the server starts")
+    assert "PyYAML" in needs and "six" not in needs
+    assert "upgrade   six is 1.17.0 in the current Python environment and 1.16.0 for this VOLTTRON instance " \
+           "(recorded)" in anyway
+    assert "missing   free 3 is recorded" in anyway and "(dropped from the record; nothing requires it)" in anyway
+    assert project.calls == []
+
+
+def test_a_refusal_needing_both_flags_says_they_go_in_opposite_directions_and_combine(project):
+    (project.path / "poetry.lock").write_text(LOCK + '\n[[package]]\nname = "boss"\nversion = "1"\n'
+                                              '[package.dependencies]\ngone = ">=2"\n')
+    present = [d for d in base_with(FakeDistribution("six", "1.15.0")) if d.metadata["Name"] != "gone"]
+    with pytest.raises(EnvironmentChangesRefused) as refused:
+        reconcile_environment(project.path, distributions=present + [FakeDistribution("boss", "1")])
+    text = str(refused.value)
+    assert "start with --accept-env-changes." in text and "start with --repair-missing." in text
+    assert "opposite directions" in text and "start with --accept-env-changes --repair-missing" in text
+
+
+def test_a_refusal_needing_one_flag_does_not_explain_combining_them(project):
+    with pytest.raises(EnvironmentChangesRefused) as refused:
+        reconcile_environment(project.path, distributions=base_with(FakeDistribution("six", "1.15.0")))
+    assert "opposite directions" not in str(refused.value)
 
 
 def test_a_downgrade_with_the_flag_is_recorded_and_editable_installs_get_their_own_command(project):
@@ -543,7 +609,7 @@ def test_a_missing_package_something_needs_is_refused_and_the_accept_flag_does_n
     for accept in (False, True):
         with pytest.raises(EnvironmentChangesRefused) as refused:
             reconcile_environment(project.path, accept=accept, distributions=present)
-        assert "required by boss; start with --repair-missing" in str(refused.value)
+        assert "required by boss; --repair-missing installs 2.0 again" in str(refused.value)
         assert "start with --accept-env-changes" not in str(refused.value)
     assert project.calls == []
 
@@ -564,7 +630,7 @@ def test_poetry_failing_to_record_restores_the_project_and_says_why(project):
         reconcile_environment(project.path, distributions=base_with(FakeDistribution("six", "1.17.0")))
     assert (project.path / "poetry.lock").read_text() == LOCK
     assert 'six = "1.16.0"' in (project.path / "pyproject.toml").read_text()
-    assert "left as it was" in str(refused.value) and "version solving failed" in str(refused.value)
+    assert "left as they were" in str(refused.value) and "version solving failed" in str(refused.value)
     assert "cannot reach a package index" in str(refused.value)
 
 
@@ -579,7 +645,7 @@ def test_an_unreadable_lock_is_a_warning_not_a_refusal(project, caplog):
     (project.path / "poetry.lock").write_text("this is [not toml")
     with caplog.at_level("WARNING", logger=environment_changes._log.name):
         assert not reconcile_environment(project.path, distributions=BASE)
-    assert "cannot compare the environment with the platform's project" in caplog.records[0].getMessage()
+    assert "cannot compare the current Python environment with the packages recorded" in caplog.records[0].getMessage()
 
 
 def test_the_flags_are_command_line_options_that_are_never_stored(tmp_path):

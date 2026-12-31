@@ -41,7 +41,7 @@ from typing import Iterable, Mapping
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
-# The Monolithic VOLTTRON meta-package: never a dependency of the platform's project.
+# The Monolithic VOLTTRON meta-package: never a dependency of the instance's poetry project.
 ALWAYS_EXCLUDED = ("volttron", )
 
 
@@ -196,12 +196,13 @@ def local_archive_installs(distributions: Iterable[metadata.Distribution], exclu
 
 @dataclass(frozen=True)
 class Drift:
-    """One package whose installation differs from the platform's project (``poetry.lock``).
+    """One package whose installation differs from what this VOLTTRON instance records (its ``poetry.lock``).
 
     ``kind`` is ``upgrade`` or ``downgrade`` (the installed version is newer or older, from the same source),
-    ``changed`` (a version that cannot be ordered), ``source`` (installed from somewhere other than the project
-    records) or ``missing`` (in the project, not installed). ``add`` is what ``poetry add`` takes to record the
-    installed package: a requirement, or a path, git or file location, with ``editable`` for a develop install.
+    ``changed`` (a version that cannot be ordered), ``source`` (installed from somewhere other than the record says),
+    ``revision`` (a git package at another commit of the same repository) or ``missing`` (recorded, not installed).
+    ``add`` is what ``poetry add`` takes to record the installed package: a requirement, or a path, git or file
+    location, with ``editable`` for a develop install.
     """
     name: str
     kind: str
@@ -211,15 +212,31 @@ class Drift:
     installed_source: tuple[str, str | None] | None = None
     add: tuple[str, ...] = ()
     editable: bool = False
+    locked_revision: str | None = None
+    installed_revision: str | None = None
 
     def describe(self) -> str:
         if self.kind == "missing":
-            return f"{self.name} {self.locked_version} is in the platform's project but not installed"
+            return (f"{self.name} {self.locked_version} is recorded for this VOLTTRON instance but not installed in "
+                    f"the current Python environment")
         if self.kind == "source":
-            return (f"{self.name} is installed from {_describe(self.installed_source)} but the platform's project "
-                    f"records it from {_describe(self.locked_source)}")
-        return (f"{self.name} is {self.installed_version} in the environment and {self.locked_version} in the "
-                f"platform's project")
+            return (f"{self.name} is installed in the current Python environment from "
+                    f"{describe_source(self.installed_source)}, but this VOLTTRON instance records it from "
+                    f"{describe_source(self.locked_source)}")
+        if self.kind == "revision":
+            return (f"{self.name} is at commit {short_commit(self.installed_revision)} in the current Python "
+                    f"environment and {short_commit(self.locked_revision)} for this VOLTTRON instance "
+                    f"({self.locked_source[1]})")
+        return (f"{self.name} is {self.installed_version} in the current Python environment and "
+                f"{self.locked_version} for this VOLTTRON instance")
+
+    def installed(self) -> str:
+        """The installed side of the difference, in words: what ``--accept-env-changes`` would keep."""
+        if self.kind == "source":
+            return f"the install from {describe_source(self.installed_source)}"
+        if self.kind == "revision":
+            return f"commit {short_commit(self.installed_revision)}"
+        return str(self.installed_version)
 
 
 def read_lock(project_dir: str | Path) -> list[dict]:
@@ -247,13 +264,13 @@ def _applies(markers) -> bool:
 
 
 def find_drift(project_dir: str | Path, distributions: Iterable[metadata.Distribution] | None = None) -> list[Drift]:
-    """Where the environment differs from the platform's project (``poetry.lock``), one entry per package.
+    """Where the environment differs from what this VOLTTRON instance records (``poetry.lock``), one entry per package.
 
-    Two kinds of difference count: where a package comes from (the index, a directory, a file, a git repository),
-    compared with where it was installed from; and, for packages from an index or a file, the version. A directory
-    or git package's version follows its checkout and is not compared. Packages whose markers do not apply here are
-    skipped, and packages installed but not in the project are left alone, as poetry leaves them. Raises ``OSError``
-    or ``ValueError`` if the lock file cannot be read.
+    Three kinds of difference count: where a package comes from (the index, a directory, a file, a git repository),
+    compared with where it was installed from; for packages from an index or a file, the version; and for git
+    packages, the commit. A directory or git package's version follows its checkout and is not compared. Packages
+    whose markers do not apply here are skipped, and packages installed but not in the project are left alone, as
+    poetry leaves them. Raises ``OSError`` or ``ValueError`` if the lock file cannot be read.
     """
     from packaging.version import InvalidVersion, Version
 
@@ -282,6 +299,14 @@ def find_drift(project_dir: str | Path, distributions: Iterable[metadata.Distrib
         if here != there:
             add, editable = _add_arguments(dist, name, here)
             drifts.append(Drift(kind="source", add=add, editable=editable, **common))
+        elif there[0] == "git":
+            # Same repository; the next poetry operation would check out the locked commit again.
+            locked_commit = (package.get("source") or {}).get("resolved_reference")
+            installed_commit = _installed_commit(dist)
+            if locked_commit and installed_commit and not _same_commit(locked_commit, installed_commit):
+                add, editable = _add_arguments(dist, name, here)
+                drifts.append(Drift(kind="revision", add=add, editable=editable, locked_revision=locked_commit,
+                                    installed_revision=installed_commit, **common))
         elif there[0] in ("index", "file", "url"):
             try:
                 a, b = Version(dist.version), Version(locked)
@@ -388,6 +413,22 @@ def _locked_source(package: Mapping, project_dir: Path) -> tuple[str, str | None
     return kind, url
 
 
-def _describe(source: tuple[str, str | None]) -> str:
+def _installed_commit(dist: metadata.Distribution) -> str | None:
+    text = dist.read_text("direct_url.json")
+    info = json.loads(text) if text else {}
+    return info.get("vcs_info", {}).get("commit_id") or None
+
+
+def _same_commit(a: str, b: str) -> bool:
+    """Whether two commit ids name the same commit; either may be abbreviated."""
+    a, b = a.lower(), b.lower()
+    return a.startswith(b) or b.startswith(a)
+
+
+def short_commit(commit: str | None) -> str:
+    return (commit or "?")[:12]
+
+
+def describe_source(source: tuple[str, str | None]) -> str:
     kind, where = source
     return "the package index" if kind == "index" else f"{kind} {where}"

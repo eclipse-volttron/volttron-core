@@ -21,7 +21,8 @@
 #
 # ===----------------------------------------------------------------------===
 # }}}
-"""What the server does when its environment no longer matches the platform's poetry project.
+"""What the server does when the current Python environment no longer matches the packages recorded for this
+VOLTTRON instance (the poetry project in ``$VOLTTRON_HOME``).
 
 Every poetry operation the platform runs brings the environment back to the project, so a package changed with pip
 after the first start would be changed back silently by the next ``vctl install``. At start the server instead
@@ -29,10 +30,11 @@ compares the two (:func:`volttron.server.environment.find_drift`) and either rec
 or refuses to start:
 
 * a compatible upgrade is recorded, and so is the removal of a package nothing else needs;
-* a downgrade or a different source (a directory, file or git install in place of the index's copy, or the other way
-  round) is recorded only with ``--accept-env-changes``, because it can bring back a vulnerability that was fixed;
+* a downgrade, a different source (a directory, file or git install in place of the index's copy, or the other way
+  round) or a git package at another commit is recorded only with ``--accept-env-changes``, because it can bring
+  back a vulnerability that was fixed;
 * a package that is missing but required by another is restored only with ``--repair-missing``, which makes the
-  environment match the project, the opposite of ``--accept-env-changes``;
+  environment match the project, the opposite of ``--accept-env-changes``; the two can be given together;
 * changes that conflict with each other or with a package's requirements never are: poetry cannot lock them.
 
 Recording a change is ``poetry add`` or ``poetry remove`` with ``--lock``, so poetry itself edits the project and
@@ -43,6 +45,7 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
@@ -58,8 +61,8 @@ REPAIR_FLAG = "--repair-missing"
 
 
 class EnvironmentChangesRefused(RuntimeError):
-    """The environment differs from the platform's project in a way that needs a decision, or that poetry cannot
-    record. The message says what and how to proceed."""
+    """The environment differs from what this VOLTTRON instance records in a way that needs a decision, or that
+    poetry cannot record. The message says what and how to proceed."""
 
 
 @dataclass
@@ -87,36 +90,56 @@ def plan_changes(drifts: Iterable[Drift], dependents: dict[str, list[str]], acce
             if repair:
                 plan.repair.append(drift)
             elif dependents.get(drift.name):
-                plan.blocked.append((drift, f"required by {', '.join(dependents[drift.name])}; start with "
-                                     f"{REPAIR_FLAG} to install it again"))
+                plan.blocked.append((drift, f"required by {', '.join(dependents[drift.name])}; {REPAIR_FLAG} "
+                                     f"installs {drift.locked_version} again"))
             else:
                 plan.drop.append(drift)
         elif accept:
             plan.adopt.append(drift)
         else:
-            plan.blocked.append((drift, f"needs {ACCEPT_FLAG}"))
+            plan.blocked.append((drift, f"{ACCEPT_FLAG} keeps {drift.installed()} and records it"))
     return plan
 
 
 def _how_to_proceed(blocked: list[tuple[Drift, str]]) -> str:
-    lines = []
-    if any(drift.kind != "missing" for drift, _ in blocked):
-        lines.append(f"* To keep the environment as it is and record it in the platform's project, start with "
-                     f"{ACCEPT_FLAG}.")
-    if any(drift.kind == "missing" for drift, _ in blocked):
-        lines.append(f"* To install the missing packages again from the platform's project, start with {REPAIR_FLAG}.")
-    lines.append("* To undo the changes instead, put the project's versions back: vctl install-lib "
+    changed = any(drift.kind != "missing" for drift, _ in blocked)
+    missing = any(drift.kind == "missing" for drift, _ in blocked)
+    lines = ["How to go on:"]
+    if changed:
+        lines.append(f"* To keep the current Python environment as it is and record it for this VOLTTRON instance, "
+                     f"start with {ACCEPT_FLAG}.")
+    if missing:
+        lines.append(f"* To install the missing packages again, as this VOLTTRON instance records them, start with "
+                     f"{REPAIR_FLAG}.")
+    if changed and missing:
+        lines.append(f"* The two flags work in opposite directions: {ACCEPT_FLAG} changes what this VOLTTRON "
+                     f"instance records to match the environment, and {REPAIR_FLAG} changes the environment to "
+                     f"match what the instance records. Neither implies the other. To keep the environment's "
+                     f"versions, sources and commits and also install the missing packages again, start with "
+                     f"{ACCEPT_FLAG} {REPAIR_FLAG}.")
+    lines.append("* To undo the changes instead, put the recorded versions back: vctl install-lib "
                  "<package>==<version>, or install the same package from the same source.")
-    lines.append("Change platform packages with vctl install-lib, so the platform's project follows them.")
+    lines.append("Change platform packages with vctl install-lib, so that what this VOLTTRON instance records follows "
+                 "them.")
     return "\n".join(lines)
 
 
-def refusal_report(project_dir: Path, blocked: list[tuple[Drift, str]]) -> str:
-    changes = "\n".join(f"  {drift.kind:9} {drift.describe()} ({reason})" for drift, reason in blocked)
-    return (f"The environment differs from the platform's project ({project_dir / 'pyproject.toml'}, poetry.lock), "
-            f"and the server will not start until you decide what to do about it. Packages changed with pip, or "
-            f"removed, would be changed back by the next vctl install, and a downgrade or a different source can "
-            f"bring back a vulnerability that was fixed.\n{changes}\n{_how_to_proceed(blocked)}")
+def refusal_report(project_dir: Path, plan: Plan) -> str:
+    """The message for a refused start: what needs a decision, what would be done anyway, and how to go on."""
+    blocked = "\n".join(f"  {drift.kind:9} {drift.describe()} ({reason})" for drift, reason in plan.blocked)
+    parts = [f"The current Python environment ({sys.prefix}) differs from the packages recorded for this VOLTTRON "
+             f"instance ({project_dir / 'pyproject.toml'}, poetry.lock), and the server will not start until you "
+             f"decide what to do about it. Packages changed with pip, or removed, would be changed back by the next "
+             f"vctl install, and a downgrade or a different source can bring back a vulnerability that was fixed.",
+             f"Needs a decision:\n{blocked}"]
+    anyway = ([f"  {drift.kind:9} {drift.describe()} (recorded)" for drift in plan.adopt]
+              + [f"  {drift.kind:9} {drift.describe()} (dropped from the record; nothing requires it)"
+                 for drift in plan.drop])
+    if anyway:
+        parts.append("Also done when the server starts (nothing has been changed yet):\n"
+                     + "\n".join(anyway))
+    parts.append(_how_to_proceed(plan.blocked))
+    return "\n".join(parts)
 
 
 def _poetry(project_dir: Path, *args: str) -> subprocess.CompletedProcess:
@@ -156,16 +179,17 @@ def _record(project_dir: Path, adopt: list[Drift], drop: list[Drift]):
             if backup.exists():
                 shutil.copy2(backup, file)
         raise EnvironmentChangesRefused(
-            "The changes to the environment cannot be recorded in the platform's project, which was left as it "
-            "was. Either they conflict with each other or with the requirements of other packages, or poetry "
-            f"cannot reach a package index (recording a change needs one).\n{failure}")
+            "The changes to the environment cannot be recorded for this VOLTTRON instance, whose pyproject.toml "
+            "and poetry.lock were left as they were. Either they conflict with each other or with the requirements "
+            "of other packages, or poetry cannot reach a package index (recording a change needs one).\n"
+            f"{failure}")
 
 
 def _restore(project_dir: Path):
     result = _poetry(project_dir, "install", "--no-root")
     if result.returncode != 0:
-        raise EnvironmentChangesRefused("The missing packages could not be installed from the platform's project "
-                                        "(installing needs a package index or poetry's cache):\n"
+        raise EnvironmentChangesRefused("The missing packages could not be installed as this VOLTTRON instance "
+                                        "records them (installing needs a package index or poetry's cache):\n"
                                         f"{_poetry_output(result)}")
 
 
@@ -173,16 +197,17 @@ def reconcile_environment(project_dir: str | Path,
                           accept: bool = False,
                           repair: bool = False,
                           distributions: Iterable[metadata.Distribution] | None = None) -> Plan:
-    """Bring the platform's project and the environment together at start, as described in the module docstring.
-    Returns what was done. Raises :class:`EnvironmentChangesRefused` if something needs a decision or cannot be
-    recorded; the project and the environment are then as they were (apart from a ``--repair-missing`` that failed
-    part way)."""
+    """Bring what this VOLTTRON instance records and the current Python environment together at start, as described
+    in the module docstring. Returns what was done. Raises :class:`EnvironmentChangesRefused` if something needs a
+    decision or cannot be recorded; the project and the environment are then as they were (apart from a
+    ``--repair-missing`` that failed part way)."""
     project_dir = Path(project_dir)
     distributions = list(metadata.distributions()) if distributions is None else list(distributions)
     try:
         drifts = find_drift(project_dir, distributions)
     except (OSError, ValueError) as e:
-        _log.warning(f"cannot compare the environment with the platform's project: {project_dir / 'poetry.lock'}: {e}")
+        _log.warning(f"cannot compare the current Python environment with the packages recorded for this VOLTTRON "
+                     f"instance: {project_dir / 'poetry.lock'}: {e}")
         return Plan()
     if not drifts:
         return Plan()
@@ -190,15 +215,15 @@ def reconcile_environment(project_dir: str | Path,
     plan = plan_changes(drifts, locked_dependents(project_dir, missing, distributions) if missing else {}, accept,
                         repair)
     if plan.blocked:
-        raise EnvironmentChangesRefused(refusal_report(project_dir, plan.blocked))
+        raise EnvironmentChangesRefused(refusal_report(project_dir, plan))
     for drift in plan.adopt:
-        _log.warning(f"Recording a change to the environment in the platform's project: {drift.describe()}")
+        _log.warning(f"Recording a change to the environment for this VOLTTRON instance: {drift.describe()}")
     for drift in plan.drop:
-        _log.warning(f"Dropping a package nothing needs from the platform's project: {drift.describe()}")
+        _log.warning(f"Dropping a package nothing needs from what this VOLTTRON instance records: {drift.describe()}")
     if plan.adopt or plan.drop:
         _record(project_dir, plan.adopt, plan.drop)
     if plan.repair:
         for drift in plan.repair:
-            _log.warning(f"Installing a missing package from the platform's project: {drift.describe()}")
+            _log.warning(f"Installing a missing package as this VOLTTRON instance records it: {drift.describe()}")
         _restore(project_dir)
     return plan
